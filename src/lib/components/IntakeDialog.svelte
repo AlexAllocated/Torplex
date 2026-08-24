@@ -76,6 +76,11 @@
     return item;
   }
 
+  function openManualWorkspace() {
+    if (!items.length) addItem({}, false);
+    activeView = 'workspace';
+  }
+
   function removeItem(clientId) {
     items = items.filter((item) => item.clientId !== clientId);
     const next = new Map(snapshots);
@@ -340,7 +345,7 @@
     const emptyIds = new Set(items
       .filter((item) => {
         const snapshot = snapshots.get(item.clientId);
-        return snapshot && !snapshot.sourceUrl && !snapshot.file;
+        return !item.sourceUrl && !snapshot?.sourceUrl && !snapshot?.file;
       })
       .map((item) => item.clientId));
     if (emptyIds.size) {
@@ -424,7 +429,7 @@
     const parameters = new URLSearchParams(window.location.search);
     const requestedPrompt = parameters.get('prompt')?.trim();
     if (requestedPrompt && !searchPrompt) searchPrompt = requestedPrompt;
-    if (parameters.get('mode') === 'sources') activeView = 'workspace';
+    if (parameters.get('mode') === 'sources') openManualWorkspace();
     void (async () => {
       try {
         const searchId = sessionStorage.getItem(activeSearchStorageKey);
@@ -455,7 +460,6 @@
     return () => controller.abort();
   });
 
-  addItem({}, false);
 </script>
 
 <section class="intake-page">
@@ -476,7 +480,7 @@
       <button class:active={activeView === 'search'} type="button" role="tab" aria-selected={activeView === 'search'} on:click={() => activeView = 'search'}>
         <span>01</span><strong>Find with AI</strong><small>Catalog intelligence</small>
       </button>
-      <button class:active={activeView === 'workspace'} type="button" role="tab" aria-selected={activeView === 'workspace'} on:click={() => activeView = 'workspace'}>
+      <button class:active={activeView === 'workspace'} type="button" role="tab" aria-selected={activeView === 'workspace'} on:click={openManualWorkspace}>
         <span>02</span><strong>Source control</strong><small>{items.length} intake module{items.length === 1 ? '' : 's'}</small>
       </button>
     </div>

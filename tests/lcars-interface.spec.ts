@@ -54,7 +54,20 @@ test("LCARS simulation supports operations and first-class AI acquisition", asyn
   await page.setViewportSize({ width: 390, height: 844 });
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
   await expect(page.getByRole("button", { name: "Prepare 1 selected" })).toBeVisible();
+  await page.getByRole("button", { name: "Prepare 1 selected" }).click();
+  await expect(page.getByRole("tab", { name: /Source control/i })).toHaveAttribute("aria-selected", "true");
+  await expect(page.locator(".bulk-intake-item")).toHaveCount(1);
+  await expect(page.locator('.bulk-intake-item input[placeholder^="magnet:"]')).not.toHaveValue('');
   expect(browserErrors).toEqual([]);
+});
+
+test("manual source control still opens with one convenient blank intake row", async ({ page }) => {
+  test.skip(!baseUrl, "TORPLEX_E2E_MOCK_URL is required");
+
+  await page.goto(`${baseUrl}/add?mode=sources`);
+  await expect(page.getByRole("tab", { name: /Source control/i })).toHaveAttribute("aria-selected", "true");
+  await expect(page.locator(".bulk-intake-item")).toHaveCount(1);
+  await expect(page.locator(".bulk-intake-item")).toContainText("New torrent 1");
 });
 
 test("Galaxy and Intrepid interfaces preserve their Starfleet visual contracts", async ({ page }) => {
