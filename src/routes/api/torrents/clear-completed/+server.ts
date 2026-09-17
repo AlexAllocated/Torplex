@@ -1,6 +1,6 @@
 import { json } from "@sveltejs/kit";
-import { clearCompletedItems } from "$lib/server/batch";
-import { getSession } from "$lib/server/auth";
+import { clearCompletedItems } from "#lib/server/batch";
+import { getSession } from "#lib/server/auth";
 
 export async function POST({ cookies }) {
   if (!getSession(cookies)) return json({ error: "Unlock Torplex to manage torrents" }, { status: 401 });

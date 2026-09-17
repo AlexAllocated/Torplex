@@ -1,8 +1,8 @@
 <script>
   import { goto } from '$app/navigation';
   import { onDestroy, onMount } from 'svelte';
-  import { beginCrtActivity } from '$lib/client/crt-activity.js';
-  import { createSearchId } from '$lib/client/search-id.js';
+  import { beginCrtActivity } from '#lib/client/crt-activity.js';
+  import { createSearchId } from '#lib/client/search-id.js';
   import IntakeItem from './IntakeItem.svelte';
 
   let items = [];

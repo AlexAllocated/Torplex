@@ -1,7 +1,7 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { SearchQualityProfile } from "$lib/search-quality";
-import type { SearchProposal } from "$lib/server/torrent-search";
+import type { SearchQualityProfile } from "#lib/search-quality";
+import type { SearchProposal } from "#lib/server/torrent-search";
 
 export type SearchSessionStatus = "running" | "completed" | "failed" | "cancelled";
 

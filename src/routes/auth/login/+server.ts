@@ -1,5 +1,5 @@
 import { json, redirect } from "@sveltejs/kit";
-import { appOrigin, authConfig, setSession, verifyPassword } from "$lib/server/auth";
+import { appOrigin, authConfig, setSession, verifyPassword } from "#lib/server/auth";
 
 export async function POST({ cookies, request, url }) {
   const origin = appOrigin(url);

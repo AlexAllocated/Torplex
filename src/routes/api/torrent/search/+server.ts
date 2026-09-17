@@ -1,7 +1,7 @@
 import { json } from "@sveltejs/kit";
-import { normalizeQualityProfile } from "$lib/search-quality";
-import { getSession } from "$lib/server/auth";
-import { finishSearchJob, startSearchJob } from "$lib/server/search-jobs";
+import { normalizeQualityProfile } from "#lib/search-quality";
+import { getSession } from "#lib/server/auth";
+import { finishSearchJob, startSearchJob } from "#lib/server/search-jobs";
 import {
   appendSearchProgress,
   cancelSearchSession,
@@ -9,8 +9,8 @@ import {
   createSearchSession,
   failSearchSession,
   getSearchSession,
-} from "$lib/server/search-sessions";
-import { createTorrentSearchProposal } from "$lib/server/torrent-search";
+} from "#lib/server/search-sessions";
+import { createTorrentSearchProposal } from "#lib/server/torrent-search";
 
 export async function GET({ cookies, url }) {
   if (!getSession(cookies)) return json({ error: "Unlock Torplex to inspect a search" }, { status: 401 });

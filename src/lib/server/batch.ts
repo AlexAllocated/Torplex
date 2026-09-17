@@ -1,13 +1,13 @@
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "fs";
 import { spawn } from "node:child_process";
-import { aria2NetworkPolicyArgs } from "$lib/server/aria2-policy";
+import { aria2NetworkPolicyArgs } from "#lib/server/aria2-policy";
 import { mkdir, readdir, rename, rm, writeFile } from "fs/promises";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { basename, join } from "path";
-import { createSmartIntakePlan, smartIntakeConfig } from "$lib/server/smart-intake";
-import { ProgressSnapshotStore } from "$lib/server/progress-snapshots";
-import { seasonNumbersFromManifest } from "$lib/server/torrent-coverage";
+import { createSmartIntakePlan, smartIntakeConfig } from "#lib/server/smart-intake";
+import { ProgressSnapshotStore } from "#lib/server/progress-snapshots";
+import { seasonNumbersFromManifest } from "#lib/server/torrent-coverage";
 
 export const root = process.env.BATCH_DIR ?? "/media/plex/.downloads/torrent-batch";
 const ignoredPeerIps = new Set((process.env.IGNORED_PEER_IPS ?? "").split(",").map((ip) => ip.trim()).filter(Boolean));

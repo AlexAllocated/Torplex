@@ -1,6 +1,6 @@
 import { json } from "@sveltejs/kit";
-import { addTorrentUpload } from "$lib/server/batch";
-import { getSession } from "$lib/server/auth";
+import { addTorrentUpload } from "#lib/server/batch";
+import { getSession } from "#lib/server/auth";
 
 export async function POST({ cookies, request }) {
   if (!getSession(cookies)) return json({ error: "Unlock Torplex to upload torrents" }, { status: 401 });

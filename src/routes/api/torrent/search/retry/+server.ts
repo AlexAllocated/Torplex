@@ -1,7 +1,7 @@
 import { json } from "@sveltejs/kit";
-import { getSession } from "$lib/server/auth";
-import { appendSearchProgress, getSearchSession, updateSearchProposal } from "$lib/server/search-sessions";
-import { retryTorrentSearchTarget } from "$lib/server/torrent-search";
+import { getSession } from "#lib/server/auth";
+import { appendSearchProgress, getSearchSession, updateSearchProposal } from "#lib/server/search-sessions";
+import { retryTorrentSearchTarget } from "#lib/server/torrent-search";
 
 export async function POST({ cookies, request }) {
   if (!getSession(cookies)) return json({ error: "Unlock Torplex to retry a search target" }, { status: 401 });

@@ -1,6 +1,6 @@
 import { json } from "@sveltejs/kit";
-import { removeTorrentItem } from "$lib/server/batch";
-import { getSession } from "$lib/server/auth";
+import { removeTorrentItem } from "#lib/server/batch";
+import { getSession } from "#lib/server/auth";
 
 export async function DELETE({ cookies, params }) {
   if (!getSession(cookies)) return json({ error: "Unlock Torplex to manage torrents" }, { status: 401 });

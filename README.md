@@ -42,7 +42,7 @@ Torplex is intentionally simple:
 ## Requirements
 
 - Linux server or VM.
-- Bun 1.3 or newer.
+- Bun 1.4 or newer.
 - `aria2c` installed and available on `PATH`.
 - Python 3 when the optional qBittorrent Nova search integration is enabled.
 - `curl`, `find`, `df`, `ps`, and `ss`.

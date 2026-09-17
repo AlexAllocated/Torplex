@@ -5,7 +5,7 @@
 
 <script>
   import { onMount } from 'svelte';
-  import { startDashboard } from '$lib/client/dashboard.js';
+  import { startDashboard } from '#lib/client/dashboard.js';
 
   onMount(() => {
     return startDashboard();

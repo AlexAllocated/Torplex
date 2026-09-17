@@ -1,14 +1,14 @@
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { seasonNumbersFromManifest } from "$lib/server/torrent-coverage";
+import { seasonNumbersFromManifest } from "#lib/server/torrent-coverage";
 import {
   assessPlexMediaQuality,
   assessSearchQuality,
   normalizeQualityProfile,
   type PlexMediaDescriptor,
   type SearchQualityProfile,
-} from "$lib/search-quality";
+} from "#lib/search-quality";
 
 const defaultPlexUrl = "http://127.0.0.1:32400";
 const pageSize = 200;

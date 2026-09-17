@@ -1,5 +1,5 @@
-import { dashboardAccess } from "$lib/server/auth";
-import { statusStream } from "$lib/server/batch";
+import { dashboardAccess } from "#lib/server/auth";
+import { statusStream } from "#lib/server/batch";
 
 export async function GET({ cookies }) {
   const access = dashboardAccess(cookies);

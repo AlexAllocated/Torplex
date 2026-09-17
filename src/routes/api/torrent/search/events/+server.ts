@@ -1,6 +1,6 @@
 import { json } from "@sveltejs/kit";
-import { getSession } from "$lib/server/auth";
-import { getSearchSession, subscribeSearchSession } from "$lib/server/search-sessions";
+import { getSession } from "#lib/server/auth";
+import { getSearchSession, subscribeSearchSession } from "#lib/server/search-sessions";
 
 export async function GET({ cookies, url, request }) {
   if (!getSession(cookies)) return json({ error: "Unlock Torplex to inspect a search" }, { status: 401 });

@@ -1,26 +1,26 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { spawn } from "node:child_process";
-import { preflightTorrentSource } from "$lib/server/batch";
+import { preflightTorrentSource } from "#lib/server/batch";
 import {
   findLibraryMatch,
   loadLibraryInventory,
   missingLibrarySeasons,
   normalizeLibraryTitle,
   type LibraryInventoryItem,
-} from "$lib/server/library-inventory";
-import { coversSeasons, seasonNumbersFromManifest } from "$lib/server/torrent-coverage";
+} from "#lib/server/library-inventory";
+import { coversSeasons, seasonNumbersFromManifest } from "#lib/server/torrent-coverage";
 import {
   assessSearchQuality,
   normalizeQualityProfile,
   searchQualityIsUsable,
   type SearchQualityProfile,
-} from "$lib/search-quality";
+} from "#lib/search-quality";
 import {
   loadProviderReliability,
   providerReliabilitySummary,
   recordProviderOutcomes,
-} from "$lib/server/provider-reliability";
+} from "#lib/server/provider-reliability";
 
 const defaultModel = "gpt-5.6-terra";
 const defaultMetadataCandidateLimit = 16;

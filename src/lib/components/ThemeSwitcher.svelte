@@ -7,7 +7,7 @@
     applyInterfaceTheme,
     interfaceTheme,
     normalizeInterfaceTheme,
-  } from '$lib/client/interface-themes.js';
+  } from '#lib/client/interface-themes.js';
 
   let { value = $bindable(DEFAULT_INTERFACE_THEME) } = $props();
   let open = $state(false);

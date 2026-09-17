@@ -4,7 +4,7 @@
 </svelte:head>
 
 <script>
-  import IntakeDialog from '$lib/components/IntakeDialog.svelte';
+  import IntakeDialog from '#lib/components/IntakeDialog.svelte';
 </script>
 
 <main class="intake-page-shell">

@@ -1,5 +1,5 @@
 import type { Handle } from "@sveltejs/kit";
-import { mockUiEnabled, mockUiResponse } from "$lib/server/mock-ui";
+import { mockUiEnabled, mockUiResponse } from "#lib/server/mock-ui";
 
 const unsafeMethods = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const formContentTypes = [

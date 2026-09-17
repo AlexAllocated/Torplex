@@ -1,9 +1,9 @@
 <script>
   import { page } from '$app/state';
   import { onMount } from 'svelte';
-  import ThemeSwitcher from '$lib/components/ThemeSwitcher.svelte';
-  import { startLcarsAudio } from '$lib/client/lcars-audio.js';
-  import { DEFAULT_INTERFACE_THEME, interfaceTheme } from '$lib/client/interface-themes.js';
+  import ThemeSwitcher from '#lib/components/ThemeSwitcher.svelte';
+  import { startLcarsAudio } from '#lib/client/lcars-audio.js';
+  import { DEFAULT_INTERFACE_THEME, interfaceTheme } from '#lib/client/interface-themes.js';
   import './dashboard.css';
 
   let { children, data } = $props();

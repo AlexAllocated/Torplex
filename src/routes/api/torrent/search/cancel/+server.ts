@@ -1,7 +1,7 @@
 import { json } from "@sveltejs/kit";
-import { getSession } from "$lib/server/auth";
-import { cancelSearchJob } from "$lib/server/search-jobs";
-import { cancelSearchSession, getSearchSession } from "$lib/server/search-sessions";
+import { getSession } from "#lib/server/auth";
+import { cancelSearchJob } from "#lib/server/search-jobs";
+import { cancelSearchSession, getSearchSession } from "#lib/server/search-sessions";
 
 export async function POST({ cookies, request }) {
   if (!getSession(cookies)) return json({ error: "Unlock Torplex to cancel a search" }, { status: 401 });

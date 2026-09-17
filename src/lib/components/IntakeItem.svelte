@@ -1,7 +1,7 @@
 <script>
   import { onDestroy, onMount } from 'svelte';
-  import { beginCrtActivity } from '$lib/client/crt-activity.js';
-  import { withSmartSetupSlot } from '$lib/client/smart-setup-queue.js';
+  import { beginCrtActivity } from '#lib/client/crt-activity.js';
+  import { withSmartSetupSlot } from '#lib/client/smart-setup-queue.js';
 
   export let clientId;
   export let initialSourceUrl = '';
