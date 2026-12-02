@@ -10,7 +10,6 @@
   let themeId = $state(DEFAULT_INTERFACE_THEME);
   const theme = $derived(interfaceTheme(themeId));
 
-  const isAcquisition = () => page.url.pathname.startsWith('/add');
   const isOperations = () => page.url.pathname === '/';
 
   onMount(() => startLcarsAudio());
@@ -32,13 +31,9 @@
     </div>
     <div class="lcars-frame-divider" aria-hidden="true"></div>
     <nav class="lcars-nav">
-      <a class:active={isAcquisition()} href="/add" aria-current={isAcquisition() ? 'page' : undefined}>
-        <span>01</span>
-        <strong>Acquire</strong>
-      </a>
       <a class:active={isOperations()} href="/" aria-current={isOperations() ? 'page' : undefined}>
-        <span>02</span>
-        <strong>Operations</strong>
+        <span>01</span>
+        <strong>Library</strong>
       </a>
       <a href="/#tactical">
         <span>03</span>

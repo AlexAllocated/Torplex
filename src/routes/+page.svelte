@@ -4,6 +4,9 @@
 </svelte:head>
 
 <script>
+  import ManifestTable from '#lib/components/ManifestTable.svelte';
+  import ConversationPanel from '#lib/components/ConversationPanel.svelte';
+  import TacticalLegend from '#lib/components/TacticalLegend.svelte';
   import { onMount } from 'svelte';
   import { startDashboard } from '#lib/client/dashboard.js';
 
@@ -26,24 +29,13 @@
       </div>
     </div>
 
-    <div class="command-grid">
-      <form class="ai-command" action="/add" method="get">
-        <label for="quickSearch">Acquisition directive</label>
-        <div class="ai-command-entry">
-          <input id="quickSearch" name="prompt" type="text" autocomplete="off" placeholder="Specify titles, series, or a collection" />
-          <button class="lcars-button primary-button" type="submit">Find with AI</button>
-        </div>
-        <div class="ai-command-status">
-          <span>SEARCH / INVENTORY / SOURCE VALIDATION</span>
-          <a href="/add?mode=sources">Manual source control</a>
-        </div>
-      </form>
+    <div class="command-grid conversation-command-grid">
+      <div id="acquisitions" class="ai-command"><ConversationPanel /></div>
 
       <div class="command-status" aria-label="Operator status">
         <div class="command-status-code">SYS 47-A</div>
         <strong id="subtitle">Waiting for the first live packet...</strong>
         <div class="command-status-actions">
-          <button id="openIntake" class="lcars-button primary-button" type="button">Acquire</button>
           <a id="logoutButton" class="lcars-button secondary-button" href="/auth/logout" hidden>Sign out</a>
         </div>
         <span id="authStatus" class="system-caption">Checking authorization</span>
@@ -107,13 +99,14 @@
       <span class="section-index">02</span>
       <div>
         <span class="section-eyebrow">Transfer control</span>
-        <h2 id="queue-title">Operations Queue</h2>
+        <h2 id="queue-title">Downloads</h2>
       </div>
       <button id="clearCompleted" class="lcars-button secondary-button" type="button" disabled>Clear completed</button>
     </div>
     <div class="queue-column-head" aria-hidden="true">
       <span>Priority / title</span><span>State</span><span>Completion</span><span>Rate</span><span>ETA</span><span>Control</span>
     </div>
+    <ManifestTable />
     <div id="items" class="items"></div>
   </section>
 
@@ -137,6 +130,7 @@
       </div>
     </div>
     <div class="tactical-status-line"><span id="routeStatus">Waiting for peer telemetry...</span><b>TACTICAL 47-03</b></div>
+    <TacticalLegend />
     <div id="worldShell" class="world-shell">
       <div class="world-map-frame">
         <div id="worldMapViewport" class="world-map-viewport">

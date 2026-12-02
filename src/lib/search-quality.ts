@@ -114,16 +114,29 @@ export function assessSearchQuality(
   name: string,
   totalBytes: number,
 ) {
-  const normalized = name.toLowerCase();
-  const detectedResolution = Number(normalized.match(/\b(2160|1080|720|480)p\b/)?.[1] || 0);
-  const hdr = /\b(?:hdr10\+?|dolby[ ._-]*vision|dovi|dv)\b/i.test(name);
-  const codec = /\b(?:x265|h\.?265|hevc)\b/i.test(name)
-    ? "h265"
-    : /\b(?:x264|h\.?264|avc)\b/i.test(name)
-      ? "h264"
-      : "unknown";
-  const tenBit = /\b(?:10[ ._-]*bit|hi10p)\b/i.test(name);
+  return assessDetectedQuality(profile, detectQuality(name), totalBytes);
+}
+
+export type QualityCompatibility = "compatible" | "incompatible" | "needs_inspection";
+
+function detectQuality(name: string) {
+  const normalized = name.replaceAll("_", " ");
+  const detectedResolution = Number(normalized.match(/\b(4320|2160|1080|720|576|480)[pi]\b/i)?.[1]
+    || (/\b(?:4k|uhd)\b/i.test(normalized) ? 2160 : 0));
+  const codec = /\b(?:x265|h[ .-]?265|hevc)\b/i.test(normalized) ? "h265"
+    : /\b(?:x264|h[ .-]?264|avc)\b/i.test(normalized) ? "h264"
+      : normalized.match(/\b(?:av1|vp9|xvid|divx|mpeg[ .-]?2)\b/i)?.[0].toLowerCase() || "unknown";
+  return {
+    detectedResolution, codec,
+    hdr: /\b(?:hdr(?:10\+?)?|dolby[ ._-]*vision|dovi|dv)\b/i.test(normalized),
+    tenBit: /\b(?:10[ ._-]*bit|hi10p|main[ ._-]*10)\b/i.test(normalized),
+  };
+}
+
+function assessDetectedQuality(profile: SearchQualityProfile, detected: ReturnType<typeof detectQuality>, totalBytes: number) {
+  const { detectedResolution, codec, hdr, tenBit } = detected;
   const violations: string[] = [];
+  const inspectionReasons: string[] = [];
   if (detectedResolution && profile.minimumResolution && detectedResolution < profile.minimumResolution) {
     violations.push(`${detectedResolution}p is below the ${profile.minimumResolution}p minimum`);
   }
@@ -134,13 +147,17 @@ export function assessSearchQuality(
   if (profile.codec !== "any" && codec !== "unknown" && codec !== profile.codec) {
     violations.push(`${codec.toUpperCase()} does not match the ${profile.codec.toUpperCase()} codec requirement`);
   }
-  if (profile.directPlay && profile.codec !== "any" && codec === "unknown") {
-    violations.push(`${profile.codec.toUpperCase()} could not be verified from the release or manifest name`);
+  if (profile.codec !== "any" && codec === "unknown") {
+    inspectionReasons.push(`${profile.codec.toUpperCase()} could not be verified from the release or manifest name`);
+  }
+  if (!detectedResolution && (profile.minimumResolution || profile.maximumResolution)) {
+    inspectionReasons.push("Resolution could not be verified from the release or manifest name");
   }
   if (profile.directPlay && tenBit) violations.push("10-bit video is outside the universal direct-play profile");
   if (profile.maxSourceGiB > 0 && totalBytes > profile.maxSourceGiB * 1024 ** 3) {
     violations.push(`source exceeds ${profile.maxSourceGiB} GiB`);
   }
+  if (profile.maxSourceGiB > 0 && !(totalBytes > 0)) inspectionReasons.push("Source size could not be verified");
   let score = 0;
   if (detectedResolution && profile.preferredResolution) {
     const distance = Math.abs(Math.log2(detectedResolution / profile.preferredResolution));
@@ -148,12 +165,67 @@ export function assessSearchQuality(
   }
   if (profile.codec !== "any" && codec !== "unknown") score += codec === profile.codec ? 14 : -9;
   if (profile.hdrMode === "prefer") score += hdr ? 14 : 0;
-  return { allowed: violations.length === 0, violations, score, detectedResolution, hdr, codec, tenBit };
+  const status: QualityCompatibility = violations.length ? "incompatible" : inspectionReasons.length ? "needs_inspection" : "compatible";
+  return { status, allowed: status === "compatible", violations, inspectionReasons, score, detectedResolution, hdr, codec, tenBit };
 }
 
-export function searchQualityIsUsable(assessment: ReturnType<typeof assessSearchQuality>) {
-  return assessment.allowed
-    || assessment.violations.every((violation) => violation.includes("could not be verified"));
+export type SearchQualityAssessment = ReturnType<typeof assessSearchQuality>;
+
+/** A compact, explicit tool result: unknown evidence is not a confirmed conflict. */
+export function qualityView(assessment: Pick<SearchQualityAssessment, "status" | "allowed" | "violations" | "inspectionReasons">) {
+  return {
+    status: assessment.status, allowed: assessment.allowed,
+    violations: assessment.violations.slice(0, 12), inspectionReasons: assessment.inspectionReasons.slice(0, 12),
+    violationCount: assessment.violations.length, inspectionReasonCount: assessment.inspectionReasons.length,
+  };
+}
+
+export function searchQualityIsUsable(assessment: SearchQualityAssessment) {
+  return assessment.status !== "incompatible";
+}
+
+export type QualityManifestFile = { index: number; path: string; length: number };
+
+/** Assess every selected video independently; one good file cannot hide a mixed-codec pack. */
+export function assessManifestQuality(
+  profile: SearchQualityProfile,
+  manifest: { payloadName: string; files: readonly QualityManifestFile[] },
+  options: { selectedFiles?: readonly number[]; sourceName?: string; totalBytes?: number } = {},
+) {
+  const selected = options.selectedFiles ? new Set(options.selectedFiles) : undefined;
+  const files = manifest.files.filter(file => (!selected || selected.has(file.index)) && file.length > 0
+    && /\.(?:mkv|mp4|m4v|avi|mov|webm|ts|m2ts)$/i.test(file.path)
+    && !/(?:^|[\/ ._-])(?:sample|trailer|featurette|extras?|proof)(?:[\/ ._-]|$)/i.test(file.path));
+  const payload = detectQuality(manifest.payloadName);
+  const listing = detectQuality(options.sourceName || "");
+  const fallback = {
+    ...payload,
+    detectedResolution: payload.detectedResolution || listing.detectedResolution,
+    codec: payload.codec !== "unknown" ? payload.codec : listing.codec,
+    hdr: payload.hdr || listing.hdr, tenBit: payload.tenBit || listing.tenBit,
+  };
+  const assessments = files.map(file => {
+    const filename = file.path.split(/[\\/]/).at(-1) || file.path;
+    const detected = detectQuality(filename);
+    const directory = detectQuality(file.path.slice(0, -filename.length));
+    const assessment = assessDetectedQuality({ ...profile, maxSourceGiB: 0 }, {
+      detectedResolution: detected.detectedResolution || directory.detectedResolution || fallback.detectedResolution,
+      codec: detected.codec !== "unknown" ? detected.codec : directory.codec !== "unknown" ? directory.codec : fallback.codec,
+      hdr: /\bSDR\b/i.test(filename) ? false : detected.hdr || directory.hdr || fallback.hdr,
+      tenBit: /\b8[ ._-]*bit\b/i.test(filename) ? false : detected.tenBit || directory.tenBit || fallback.tenBit,
+    }, file.length);
+    return { index: file.index, path: file.path, ...assessment };
+  });
+  const violations = [...new Set(assessments.flatMap(file => file.violations.map(reason => `${file.path}: ${reason}`)))];
+  const inspectionReasons = [...new Set(assessments.flatMap(file => file.inspectionReasons.map(reason => `${file.path}: ${reason}`)))];
+  if (!files.length) inspectionReasons.push("No selected video files were available for quality inspection");
+  if (selected && [...selected].some(index => !manifest.files.some(file => file.index === index))) {
+    inspectionReasons.push("Some selected file indices are absent from the inspected manifest");
+  }
+  const totalBytes = options.totalBytes ?? files.reduce((total, file) => total + file.length, 0);
+  if (profile.maxSourceGiB > 0 && totalBytes > profile.maxSourceGiB * 1024 ** 3) violations.push(`source exceeds ${profile.maxSourceGiB} GiB`);
+  const status: QualityCompatibility = violations.length ? "incompatible" : inspectionReasons.length ? "needs_inspection" : "compatible";
+  return { status, allowed: status === "compatible", violations, inspectionReasons, totalBytes, files: assessments };
 }
 
 export type PlexMediaDescriptor = {
@@ -173,21 +245,11 @@ export function assessPlexMediaQuality(profile: SearchQualityProfile, media: Ple
     : videoCodec === "h264" || videoCodec === "avc"
       ? "h264"
       : videoCodec || "unknown";
-  const resolution = Number.parseInt(String(media.videoResolution || media.height || "0"), 10) || 0;
+  const resolutionName = String(media.videoResolution || "").toLowerCase();
+  const resolution = resolutionName === "4k" ? 2160 : resolutionName === "sd" ? 480
+    : Number.parseInt(String(media.videoResolution || media.height || "0"), 10) || 0;
   const descriptor = `${media.file || ""} ${media.videoProfile || ""}`;
-  const hdr = /\b(?:hdr10\+?|dolby[ ._-]*vision|dovi|dv)\b/i.test(descriptor);
-  const tenBit = /\b(?:10[ ._-]*bit|hi10p|main[ ._-]*10)\b/i.test(descriptor);
-  const violations: string[] = [];
-  if (profile.minimumResolution && resolution && resolution < profile.minimumResolution) {
-    violations.push(`${resolution}p is below the ${profile.minimumResolution}p minimum`);
-  }
-  if (profile.maximumResolution && resolution && resolution > profile.maximumResolution) {
-    violations.push(`${resolution}p exceeds the ${profile.maximumResolution}p maximum`);
-  }
-  if (profile.hdrMode === "avoid" && hdr) violations.push("HDR is disabled by the profile");
-  if (profile.codec !== "any" && codec !== profile.codec) {
-    violations.push(`${codec.toUpperCase()} does not match the ${profile.codec.toUpperCase()} codec requirement`);
-  }
-  if (profile.directPlay && tenBit) violations.push("10-bit video is outside the universal direct-play profile");
-  return { allowed: violations.length === 0, violations, codec, resolution, hdr, tenBit };
+  return { ...assessDetectedQuality({ ...profile, maxSourceGiB: 0 }, {
+    ...detectQuality(descriptor), codec, detectedResolution: resolution,
+  }, 0), resolution };
 }

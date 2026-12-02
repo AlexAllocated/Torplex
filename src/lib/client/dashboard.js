@@ -1,7 +1,12 @@
 import { goto } from '$app/navigation';
+import { acquisitionRequests, acquisitionTransfers } from '../acquisition-state';
+import { buildTransferVisuals, shapePath, shapeMask } from '../tactical-visuals';
+import { transferQueueState, queueLabel, queueDetail } from '../ingest-view';
+import { isWorkDismissed, workIsComplete } from '../manifest-dismissal';
 
 export function startDashboard() {
 let stopped = false;
+let manifestRequests = [];
 function fmt(bytes) {
   if (!Number.isFinite(bytes)) return "";
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -91,20 +96,10 @@ const sessionState = {
   loginUrl: '/auth/login',
   logoutUrl: '/auth/logout',
 };
-const shapePalette = [
-  'circle',
-  'square',
-  'triangle',
-  'diamond',
-  'pentagon',
-  'hexagon',
-  'star',
-  'cross',
-  'chevron',
-  'hourglass',
-  'ring',
-  'plus',
-];
+let transferVisuals = new Map();
+let visualSignature = '';
+let markerEpoch = -1;
+const glyphPaths = new Map();
 const defaultPhosphorRgb = '136, 153, 255';
 const defaultActiveStateRgb = '252, 193, 159';
 const defaultDangerStateRgb = '207, 79, 79';
@@ -244,6 +239,8 @@ function rowIdFor(id) {
 }
 
 function progressDetailFor(item) {
+  const waiting = transferQueueState(item);
+  if (waiting) return (item.queueReason || queueDetail(waiting)) + (item.progress.downloadedBytes ? ' · ' + fmt(item.progress.downloadedBytes) + ' saved' : '');
   const aiState = {
     researching: 'AI researching',
     applying: 'AI applying fixes',
@@ -794,109 +791,45 @@ function currentCompletedStateRgb() {
 
 function itemVisual(itemId) {
   const id = String(itemId || 'unknown');
-  const activeIds = latestItems
-    .filter((item) => item.status === 'active')
-    .map((item) => String(item.id));
-  const activeIndex = activeIds.indexOf(id);
-  if (activeIndex >= 0) {
-    return {
-      rgb: currentActiveStateRgb(),
-      shape: shapePalette[activeIndex % shapePalette.length],
-    };
-  }
-  const hash = hashString(id);
-  return {
-    rgb: currentActiveStateRgb(),
-    shape: shapePalette[hash % shapePalette.length],
-  };
+  if (!transferVisuals.has(id)) transferVisuals.set(id, buildTransferVisuals([{ id }], []).get(id));
+  return transferVisuals.get(id);
 }
 
-function traceGlyph(ctx, shape, radius) {
-  const polygon = (sides, rotation = -Math.PI / 2) => {
-    for (let index = 0; index < sides; index += 1) {
-      const angle = rotation + index * Math.PI * 2 / sides;
-      const x = Math.cos(angle) * radius;
-      const y = Math.sin(angle) * radius;
-      if (index) ctx.lineTo(x, y);
-      else ctx.moveTo(x, y);
-    }
-    ctx.closePath();
-  };
-  if (shape === 'circle' || shape === 'ring') {
-    ctx.arc(0, 0, radius, 0, Math.PI * 2);
-  } else if (shape === 'square') {
-    ctx.rect(-radius * .76, -radius * .76, radius * 1.52, radius * 1.52);
-  } else if (shape === 'triangle') {
-    polygon(3);
-  } else if (shape === 'diamond') {
-    polygon(4);
-  } else if (shape === 'pentagon') {
-    polygon(5);
-  } else if (shape === 'hexagon') {
-    polygon(6);
-  } else if (shape === 'star') {
-    for (let index = 0; index < 10; index += 1) {
-      const pointRadius = index % 2 ? radius * .42 : radius;
-      const angle = -Math.PI / 2 + index * Math.PI / 5;
-      const x = Math.cos(angle) * pointRadius;
-      const y = Math.sin(angle) * pointRadius;
-      if (index) ctx.lineTo(x, y);
-      else ctx.moveTo(x, y);
-    }
-    ctx.closePath();
-  } else if (shape === 'cross') {
-    const inner = radius * .34;
-    ctx.moveTo(-radius, -inner);
-    ctx.lineTo(-inner, -inner);
-    ctx.lineTo(-inner, -radius);
-    ctx.lineTo(inner, -radius);
-    ctx.lineTo(inner, -inner);
-    ctx.lineTo(radius, -inner);
-    ctx.lineTo(radius, inner);
-    ctx.lineTo(inner, inner);
-    ctx.lineTo(inner, radius);
-    ctx.lineTo(-inner, radius);
-    ctx.lineTo(-inner, inner);
-    ctx.lineTo(-radius, inner);
-    ctx.closePath();
-  } else if (shape === 'chevron') {
-    ctx.moveTo(-radius, -radius * .72);
-    ctx.lineTo(-radius * .25, 0);
-    ctx.lineTo(-radius, radius * .72);
-    ctx.lineTo(-radius * .25, radius);
-    ctx.lineTo(radius, 0);
-    ctx.lineTo(-radius * .25, -radius);
-    ctx.closePath();
-  } else if (shape === 'hourglass') {
-    ctx.moveTo(-radius, -radius);
-    ctx.lineTo(radius, -radius);
-    ctx.lineTo(radius * .28, 0);
-    ctx.lineTo(radius, radius);
-    ctx.lineTo(-radius, radius);
-    ctx.lineTo(-radius * .28, 0);
-    ctx.closePath();
-  } else {
-    const inner = radius * .28;
-    ctx.rect(-inner, -radius, inner * 2, radius * 2);
-    ctx.rect(-radius, -inner, radius * 2, inner * 2);
+function visualGroups(visual) {
+  const groups = new Map();
+  for (const member of visual.members) {
+    const key = member.workKey + ':' + (member.season ?? 'movie');
+    if (!groups.has(key)) groups.set(key, { rgb: member.rgb, members: [] });
+    groups.get(key).members.push(member);
   }
+  return groups.size ? [...groups.values()] : [{ rgb: visual.rgb, members: [visual] }];
+}
+
+// Packs share one transfer. Cycle its included episodes rather than invent per-file telemetry.
+function currentMember(group) {
+  return group.members[Math.floor(performance.now() / 4000) % group.members.length];
+}
+
+function styleMarker(marker, visual) {
+  marker.dataset.shape = visual.shape;
+  marker.style.setProperty('--tactical-rgb', visual.rgb);
+  marker.style.setProperty('--tactical-mask', shapeMask(visual.shape));
+  if (visual.season !== undefined) marker.dataset.season = visual.season;
+  else delete marker.dataset.season;
+  if (visual.episode !== undefined) marker.dataset.episode = visual.episode;
+  else delete marker.dataset.episode;
+  marker.title = visual.label;
 }
 
 function drawGlyph(ctx, point, shape, radius, rgb, alpha, glow = 0) {
+  if (!glyphPaths.has(shape)) glyphPaths.set(shape, new Path2D(shapePath(shape)));
   ctx.save();
-  ctx.translate(point.x, point.y);
-  ctx.beginPath();
-  traceGlyph(ctx, shape, radius);
+  ctx.translate(point.x - radius, point.y - radius);
+  ctx.scale(radius / 12, radius / 12);
   ctx.fillStyle = 'rgba(' + rgb + ', ' + alpha + ')';
-  ctx.strokeStyle = 'rgba(' + rgb + ', ' + alpha + ')';
   ctx.shadowColor = 'rgba(' + rgb + ', ' + alpha + ')';
   ctx.shadowBlur = glow;
-  if (shape === 'ring') {
-    ctx.lineWidth = Math.max(1.5, radius * .38);
-    ctx.stroke();
-  } else {
-    ctx.fill();
-  }
+  ctx.fill(glyphPaths.get(shape), 'evenodd');
   ctx.restore();
 }
 
@@ -1034,7 +967,7 @@ function renderMapPeerLabels(width, height) {
       node = document.createElement('div');
       node.className = 'map-peer-label';
       const marker = document.createElement('span');
-      marker.className = 'map-peer-marker';
+      marker.className = 'map-peer-markers';
       const img = document.createElement('img');
       img.loading = 'eager';
       img.decoding = 'async';
@@ -1061,10 +994,10 @@ function renderMapPeerLabels(width, height) {
     const rateText = formatPeerRate(item.peer.receiveRateBps);
     const text = item.peer.label ? item.peer.label + ' ' + rateText : rateText;
     const country = item.peer.country || item.peer.countryCode || 'Unknown country';
-    const detailText = ' / ' + country + ' / ' + item.peer.ip + ':' + item.peer.port;
-    const flagUrl = flagUrlForCountry(item.peer.countryCode);
     const visual = itemVisual(item.peer.itemId || item.peer.pid || item.peer.ip);
-    const marker = node.querySelector('.map-peer-marker');
+    const detailText = ' / ' + visual.label + ' / ' + country + ' / ' + item.peer.ip + ':' + item.peer.port;
+    const flagUrl = flagUrlForCountry(item.peer.countryCode);
+    const marker = node.querySelector('.map-peer-markers');
     const img = node.querySelector('img');
     const span = node.querySelector('.map-peer-speed');
     const detail = node.querySelector('.map-peer-detail');
@@ -1075,7 +1008,17 @@ function renderMapPeerLabels(width, height) {
         img.alt = item.peer.countryCode || '';
       }
     }
-    if (marker) marker.dataset.shape = visual.shape;
+    const groups = visualGroups(visual);
+    if (marker) {
+      while (marker.children.length > groups.length) marker.lastElementChild.remove();
+      groups.forEach((group, index) => {
+        let glyph = marker.children[index];
+        if (!glyph) { glyph = document.createElement('span'); glyph.className = 'map-peer-marker'; marker.appendChild(glyph); }
+        styleMarker(glyph, currentMember(group));
+        glyph.dataset.transferId = item.peer.itemId || '';
+      });
+    }
+    node.style.setProperty('--tactical-rgb', groups[0].rgb);
     if (span) span.textContent = text;
     if (detail) {
       const detailChanged = detail.dataset.fullText !== detailText;
@@ -1084,8 +1027,8 @@ function renderMapPeerLabels(width, height) {
         animatePeerLabelDetail(node, true);
       }
     }
-    const collapsedWidth = Math.min(176, Math.max(98, 42 + (flagUrl ? 28 : 0) + text.length * 7.2));
-    const labelHeight = 24;
+    const collapsedWidth = Math.min(width - 16, Math.max(98, 42 + Math.min(6, groups.length) * 17 + (flagUrl ? 28 : 0) + text.length * 7.2));
+    const labelHeight = Math.max(28, node.offsetHeight);
     const point = cameraPoint({ x: item.x, y: item.y });
     if (point.x < -24 || point.x > width + 24 || point.y < -24 || point.y > height + 24) {
       node.style.opacity = '0';
@@ -1184,12 +1127,23 @@ function prepareMapGeometry(width, height) {
       x: (routeTarget.x + screen.x) / 2,
       y: (routeTarget.y + screen.y) / 2 - Math.min(80, Math.abs(routeTarget.x - screen.x) * .12),
     };
+    const visual = itemVisual(item.peer.itemId || item.peer.pid || item.peer.ip);
+    const groups = visualGroups(visual);
+    const dx = screen.x - routeTarget.x;
+    const dy = screen.y - routeTarget.y;
+    const length = Math.max(1, Math.hypot(dx, dy));
+    const lanes = groups.map((group, index) => {
+      const offset = (index - (groups.length - 1) / 2) * 9;
+      return { ...group, screen: { x: screen.x - dy / length * offset, y: screen.y + dx / length * offset },
+        control: { x: control.x - dy / length * offset, y: control.y + dx / length * offset } };
+    });
     return {
       item,
       peer: item.peer,
       screen,
       control,
-      visual: itemVisual(item.peer.itemId || item.peer.pid || item.peer.ip),
+      visual,
+      lanes,
       rateBps: Number(item.peer.receiveRateBps) || 0,
     };
   });
@@ -1266,23 +1220,26 @@ function drawWorldStaticFrame() {
     ctx.stroke();
     ctx.restore();
   }
-  geometry.activePeers.forEach((entry) => {
+  geometry.activePeers.forEach((entry) => entry.lanes.forEach((lane) => {
     ctx.beginPath();
     ctx.moveTo(geometry.routeTarget.x, geometry.routeTarget.y);
-    ctx.quadraticCurveTo(entry.control.x, entry.control.y, entry.screen.x, entry.screen.y);
-    ctx.strokeStyle = 'rgba(' + entry.visual.rgb + ', .17)';
+    ctx.quadraticCurveTo(lane.control.x, lane.control.y, lane.screen.x, lane.screen.y);
+    ctx.strokeStyle = 'rgba(' + lane.rgb + ', .17)';
     ctx.lineWidth = 7;
     ctx.stroke();
-    ctx.strokeStyle = 'rgba(' + entry.visual.rgb + ', .88)';
+    ctx.strokeStyle = 'rgba(' + lane.rgb + ', .88)';
     ctx.lineWidth = 2.7;
     ctx.stroke();
-  });
+  }));
   geometry.peers.filter((entry) => !entry.peer.active).forEach((entry) => {
     const alpha = entry.peer.probing ? .72 : .38;
     const outerRadius = entry.peer.probing ? 7.5 : 6;
     const innerRadius = entry.peer.probing ? 4.65 : 3.9;
-    drawGlyph(ctx, entry.screen, entry.visual.shape, outerRadius, entry.visual.rgb, .07 * alpha, 2);
-    drawGlyph(ctx, entry.screen, entry.visual.shape, innerRadius, entry.visual.rgb, .68 * alpha, 1);
+    entry.lanes.forEach(lane => {
+      const member = currentMember(lane);
+      drawGlyph(ctx, lane.screen, member.shape, outerRadius, lane.rgb, .07 * alpha, 2);
+      drawGlyph(ctx, lane.screen, member.shape, innerRadius, lane.rgb, .68 * alpha, 1);
+    });
     if (entry.peer.infrastructure) {
       ctx.beginPath();
       ctx.arc(entry.screen.x, entry.screen.y, outerRadius + 3, 0, Math.PI * 2);
@@ -1296,6 +1253,13 @@ function drawWorldStaticFrame() {
 }
 
 function drawWorldFrame(now) {
+  const epoch = Math.floor(now / 4000);
+  if (epoch !== markerEpoch) {
+    markerEpoch = epoch;
+    swarmMap.labelsDirty = true;
+    mapStatic.dirty = true;
+    scheduleMapStatic();
+  }
   swarmMap.raf = 0;
   if (!mapCanRender()) {
     updateMapRenderingState();
@@ -1351,33 +1315,29 @@ function drawWorldFrame(now) {
     }
   }
 
-  geometry.activePeers.forEach(({ item, peer, screen, control, visual, rateBps }) => {
-    const alpha = 1;
+  geometry.activePeers.forEach(({ item, peer, screen, lanes, rateBps }) => {
     const peerPulse = pulseForSpeed(now, rateBps, item.phase + Math.PI);
-    const activeColor = visual.rgb;
     const start = { x: routeTarget.x, y: routeTarget.y };
-    const end = { x: screen.x, y: screen.y };
-
-    if (Math.round(rateBps) > 0) {
-      const speedFactor = streamSpeedFactor(rateBps);
-      const packetCount = Math.max(2, Math.min(10, Math.round(2 + speedFactor * 2.1)));
-      for (let i = 0; i < packetCount; i += 1) {
-        const travel = ((now / (2600 / speedFactor)) + i / packetCount + item.phase) % 1;
-        const t = 1 - travel;
-        const packetAlpha = alpha * (.42 + .58 * Math.sin(travel * Math.PI));
-        drawPacketGlyph(ctx, start, control, end, t, visual.shape, activeColor, packetAlpha);
+    const activePeerRadius = 4.2 + (1 - peerPulse.value) * 2.5;
+    lanes.forEach((lane, laneIndex) => {
+      const member = currentMember(lane);
+      if (Math.round(rateBps) > 0) {
+        const speedFactor = streamSpeedFactor(rateBps);
+        // Keep a series pack within roughly the same animation budget as one transfer.
+        const packetCount = Math.max(1, Math.ceil(Math.min(10, Math.round(2 + speedFactor * 2.1)) / lanes.length));
+        for (let i = 0; i < packetCount; i += 1) {
+          const travel = ((now / (2600 / speedFactor)) + i / packetCount + item.phase + laneIndex * .17) % 1;
+          const packetAlpha = .42 + .58 * Math.sin(travel * Math.PI);
+          drawPacketGlyph(ctx, start, lane.control, lane.screen, 1 - travel, member.shape, lane.rgb, packetAlpha);
+        }
       }
-    }
-
-    const activePeerRadius = 3.375 + (1 - peerPulse.value) * 3.375;
-    const outerRadius = activePeerRadius + 4.5;
-    const innerRadius = activePeerRadius;
-    drawGlyph(ctx, screen, visual.shape, outerRadius, activeColor, .17 * alpha, 3);
-    drawGlyph(ctx, screen, visual.shape, innerRadius, activeColor, alpha, 4);
+      drawGlyph(ctx, lane.screen, member.shape, activePeerRadius + 4.5, lane.rgb, .17, 3);
+      drawGlyph(ctx, lane.screen, member.shape, activePeerRadius, lane.rgb, 1, 4);
+    });
     if (peer.infrastructure) {
       ctx.beginPath();
-      ctx.arc(screen.x, screen.y, outerRadius + 3, 0, Math.PI * 2);
-      ctx.strokeStyle = 'rgba(' + themeRgb + ', ' + (.9 * alpha) + ')';
+      ctx.arc(screen.x, screen.y, activePeerRadius + 7.5, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(' + themeRgb + ', .9)';
       ctx.lineWidth = 1.6;
       ctx.stroke();
     }
@@ -1401,6 +1361,15 @@ function drawWorldFrame(now) {
 function renderItems(items) {
   const container = document.getElementById('items');
   latestItems = Array.isArray(items) ? items : [];
+  transferVisuals = buildTransferVisuals(latestItems, manifestRequests);
+  const signature = JSON.stringify([...transferVisuals]);
+  if (signature !== visualSignature) {
+    visualSignature = signature;
+    swarmMap.geometryDirty = true;
+    swarmMap.labelsDirty = true;
+    mapStatic.dirty = true;
+    scheduleMapStatic();
+  }
   const seen = new Set();
   const priority = { active: 0, organizing: 0, pending: 1, failed: 2, completed: 3 };
   const rowMarkup =
@@ -1411,7 +1380,8 @@ function renderItems(items) {
     '<div class="item-stat item-rate"><div class="label">Rate</div><div data-role="rate"></div></div>' +
     '<div class="item-stat item-eta"><div class="label">ETA</div><div data-role="eta"></div></div>' +
     '<div class="item-actions"><button data-role="remove" class="danger-button" type="button">Remove</button></div>';
-  const orderedItems = items
+  acquisitionTransfers.set(latestItems.map(item => ({ ...item, shape: itemVisual(item.id).shape, visual: itemVisual(item.id) })));
+  const orderedItems = items.filter(item => !manifestRequests.some(request => request.works.some(work => work.units.length && (item.ingest?.requestId === request.id && item.ingest?.workId === work.id || request.sources.some(source => source.workId === work.id && source.queueId === item.id)))))
     .map((item, index) => ({ item, index }))
     .sort((a, b) => {
       const priorityDelta = (priority[a.item.status] ?? 1) - (priority[b.item.status] ?? 1);
@@ -1437,7 +1407,8 @@ function renderItems(items) {
 
     const progress = item.status === 'completed' ? 100 : clamp(item.progress.percent);
     const statusClass = statusClassFor(item.status);
-    row.className = 'item ' + statusClass + (item.status === 'pending' ? ' reorderable' : '') + (queueDragId === item.id ? ' is-dragging' : '');
+    const waiting = transferQueueState(item);
+    row.className = 'item ' + statusClass + (waiting ? ' ' + waiting : '') + (item.status === 'pending' ? ' reorderable' : '') + (queueDragId === item.id ? ' is-dragging' : '');
     row.dataset.itemId = item.id;
     row.dataset.address = 'Q/' + String(queueIndex + 1).padStart(3, '0');
     setText(row.querySelector('[data-role="title"]'), item.title);
@@ -1449,13 +1420,13 @@ function renderItems(items) {
         marker.remove();
       } else {
         marker.className = 'torrent-marker';
-        marker.dataset.shape = visual.shape;
+        styleMarker(marker, visual);
       }
     }
 
     const chip = row.querySelector('[data-role="status"]');
-    chip.className = 'chip ' + statusClass;
-    const visibleStatus = item.aiMetadataStatus === 'researching'
+    chip.className = 'chip ' + (waiting || statusClass);
+    const visibleStatus = waiting ? queueLabel(waiting) : item.aiMetadataStatus === 'researching'
       ? 'AI review'
       : item.aiMetadataStatus === 'applying'
         ? 'AI fixing'
@@ -1467,15 +1438,15 @@ function renderItems(items) {
     tweenElementNumber(
       row.querySelector('[data-role="progress-label"]'),
       progress,
-      (value) => value ? Math.round(value) + '%' : 'waiting',
+      (value) => value ? Math.round(value) + '%' : waiting ? queueLabel(waiting) : 'waiting',
       700,
     );
     row.querySelector('[data-role="fill"]').style.width = progress + '%';
     const detail = row.querySelector('[data-role="detail"]');
     setText(detail, progressDetailFor(item));
     if (detail) detail.title = item.aiMetadataSummary || '';
-    setText(row.querySelector('[data-role="rate"]'), item.progress.phase === 'verifying' ? '-' : item.progress.rate || '-');
-    setText(row.querySelector('[data-role="eta"]'), item.progress.eta || '-');
+    setText(row.querySelector('[data-role="rate"]'), waiting || item.progress.phase === 'verifying' ? '-' : item.progress.rate || '-');
+    setText(row.querySelector('[data-role="eta"]'), waiting ? '-' : item.progress.eta || '-');
     const remove = row.querySelector('[data-role="remove"]');
     if (remove) {
       remove.disabled = !sessionState.authenticated;
@@ -1484,7 +1455,7 @@ function renderItems(items) {
     }
     const dragHandle = row.querySelector('[data-role="drag-handle"]');
     if (dragHandle) {
-      const canReorder = item.status === 'pending' && sessionState.authenticated && !queueOrderSaving;
+      const canReorder = item.status === 'pending' && sessionState.authenticated && !queueOrderSaving && !items.some(entry => entry.ingest && ['pending','active','organizing'].includes(entry.status));
       dragHandle.hidden = item.status !== 'pending';
       dragHandle.disabled = !canReorder;
       dragHandle.draggable = canReorder;
@@ -1515,10 +1486,16 @@ function renderItems(items) {
   renderQueueControls();
 }
 
+function completedRowCount() {
+  const works = manifestRequests.flatMap(request => request.works.filter(work => workIsComplete(work) && !isWorkDismissed(request, work)));
+  const transfers = latestItems.filter(item => item.status === 'completed' && !manifestRequests.some(request => request.works.some(work => work.units.length && (item.ingest?.requestId === request.id && item.ingest?.workId === work.id || request.sources.some(source => source.workId === work.id && source.queueId === item.id)))));
+  return works.length + transfers.length;
+}
+
 function renderQueueControls() {
   const clear = document.getElementById('clearCompleted');
   if (!clear) return;
-  const completedCount = latestItems.filter((item) => item.status === 'completed').length;
+  const completedCount = completedRowCount();
   clear.disabled = !sessionState.authenticated || completedCount === 0;
   clear.textContent = completedCount ? 'Clear Completed (' + completedCount + ')' : 'Clear Completed';
 }
@@ -1549,15 +1526,16 @@ async function removeTorrentItem(item) {
 
 async function clearCompletedItems() {
   if (!sessionState.authenticated) return;
-  const completedCount = latestItems.filter((item) => item.status === 'completed').length;
+  const completedCount = completedRowCount();
   if (!completedCount) return;
-  if (!window.confirm('Clear ' + completedCount + ' completed queue row' + (completedCount === 1 ? '' : 's') + '?\n\nPlex media stays in place.')) return;
+  if (!window.confirm('Clear ' + completedCount + ' finished download entr' + (completedCount === 1 ? 'y' : 'ies') + '?\n\nPlex media stays in place.')) return;
   const clear = document.getElementById('clearCompleted');
   if (clear) clear.disabled = true;
   try {
     const res = await fetch('/api/torrents/clear-completed', { method: 'POST' });
     const payload = await res.json();
     if (!res.ok) throw new Error(payload.error || 'Clear completed failed');
+    window.dispatchEvent(new Event('torplex:refresh'));
     await refreshFallback();
   } catch (error) {
     window.alert(error instanceof Error ? error.message : String(error));
@@ -1840,18 +1818,18 @@ function setAuthStatus(message) {
 function renderSessionControls() {
   const open = document.getElementById('openIntake');
   const logout = document.getElementById('logoutButton');
-  if (!open) return;
-
-  open.disabled = false;
+  if (open) open.disabled = false;
   if (!sessionState.configured) {
-    open.textContent = 'System unavailable';
-    open.disabled = true;
+    if (open) {
+      open.textContent = 'System unavailable';
+      open.disabled = true;
+    }
     setAuthStatus('Upload locked');
   } else if (!sessionState.authenticated) {
-    open.textContent = 'Authorize';
+    if (open) open.textContent = 'Authorize';
     setAuthStatus('Upload locked');
   } else {
-    open.textContent = 'New acquisition';
+    if (open) open.textContent = 'Acquisitions';
     setAuthStatus('Unlocked');
   }
 
@@ -2005,7 +1983,7 @@ function initIntakeNavigation() {
       void goto(sessionState.loginUrl || '/auth/login');
       return;
     }
-    void goto('/add');
+    void goto('/#acquisitions');
   });
 }
 
@@ -2720,6 +2698,10 @@ const onInterfaceTheme = () => {
   scheduleMapStatic();
   startMapAnimation();
 };
+const disposeAcquisitions = acquisitionRequests.subscribe(requests => {
+  manifestRequests = requests.filter(request => request.status !== 'cancelled');
+  renderItems(latestItems);
+});
 window.addEventListener('torplex:refresh', onRefresh);
 window.addEventListener('torplex:interface-theme', onInterfaceTheme);
 window.addEventListener('scroll', onScroll, { passive: true });
@@ -2727,6 +2709,7 @@ window.addEventListener('resize', onResize);
 
 return () => {
   stopped = true;
+  disposeAcquisitions();
   events?.close();
   if (fallbackTimer) clearInterval(fallbackTimer);
   if (consoleClockTimer) clearInterval(consoleClockTimer);

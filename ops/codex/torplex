@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Use the active Torplex acquisition's scoped tool broker over a Unix socket."""
+import argparse
+import http.client
+import json
+import os
+import socket
+import sys
+import urllib.parse
+import uuid
+
+
+class UnixConnection(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=300)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    tools = commands.add_parser("tools", help="List available tools or inspect one tool's schema")
+    tools.add_argument("name", nargs="?")
+    call = commands.add_parser("call", help="Execute a tool; use '-' to read JSON arguments from stdin")
+    call.add_argument("name")
+    call.add_argument("arguments")
+    call.add_argument("--id", help="Stable id for this call; reuse it only when retrying the same operation")
+    args = parser.parse_args()
+    call_id = None
+    connection = None
+    try:
+        body = None
+        headers = {}
+        if args.command == "tools":
+            method = "GET"
+            path = "/tools" + ("?" + urllib.parse.urlencode({"name": args.name}) if args.name else "")
+        else:
+            call_id = args.id if args.id is not None else "cli-" + str(uuid.uuid4())
+            raw = sys.stdin.read(1024 * 1024 + 1) if args.arguments == "-" else args.arguments
+            if len(raw.encode("utf-8")) > 1024 * 1024:
+                raise ValueError("Tool arguments exceed 1 MiB; use smaller batches")
+            arguments = json.loads(raw)
+            body = json.dumps({"name": args.name, "arguments": arguments, "id": call_id}, ensure_ascii=False).encode("utf-8")
+            if len(body) > 1024 * 1024:
+                raise ValueError("Tool request exceeds 1 MiB; use smaller batches")
+            headers = {"Content-Type": "application/json"}
+            method, path = "POST", "/call"
+        socket_path = os.environ.get("TORPLEX_CODEX_BROKER_SOCKET") or os.environ.get("TORPLEX_BROKER_SOCKET") or "/run/torplex-ai/broker.sock"
+        connection = UnixConnection(socket_path)
+        connection.request(method, path, body=body, headers=headers)
+        response = connection.getresponse()
+        result = json.loads(response.read())
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if 200 <= response.status < 300 and result.get("ok", True) else 1
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        result = {"ok": False, "error": str(error)}
+        if call_id is not None:
+            result["id"] = call_id
+        print(json.dumps(result, ensure_ascii=False))
+        return 1
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

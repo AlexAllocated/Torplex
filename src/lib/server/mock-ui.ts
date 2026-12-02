@@ -1,5 +1,42 @@
 const startedAt = Date.now();
 
+// Isolated UI simulation: these messages never reach the agent or download APIs.
+type MockMessage = { id: string; role: 'user' | 'assistant' | 'activity'; content: string; createdAt: string; status?: 'pending' | 'received' };
+const mockConversation = { id: 'mock-conversation', messages: [] as MockMessage[], status: 'idle' as 'idle' | 'working' | 'paused', activity: '', approved: false };
+
+function mockConversationResponse() {
+  if (mockConversation.status === 'working') {
+    for (const message of [...mockConversation.messages]) {
+      if (message.role !== 'user' || message.status !== 'pending' || Date.now() - Date.parse(message.createdAt) < 1000) continue;
+      message.status = 'received';
+      mockConversation.messages.push({ id: `reply-${message.id}`, role: 'assistant', content: 'I’ve received your request. I’m checking the episode list and available sources. You can keep adding details here while I work.', createdAt: new Date().toISOString() });
+    }
+  }
+  return jsonResponse({ conversation: mockConversation });
+}
+
+async function mockConversationPost(request: Request) {
+  const body = await request.json();
+  if (body.action === 'stop') {
+    mockConversation.status = 'paused'; mockConversation.activity = 'AI paused. Existing downloads continue.';
+    return mockConversationResponse();
+  }
+  if (body.action === 'resume' && mockConversation.approved) {
+    mockConversation.status = 'working'; mockConversation.activity = 'Checking simulated sources';
+    return mockConversationResponse();
+  }
+  if (typeof body.message !== 'string' || !body.message.trim() || (!mockConversation.approved && body.approved !== true)) return jsonResponse({ error: 'A message and initial approval are required.' }, 400);
+  if (!mockConversation.messages.some(message => message.id === body.clientMessageId)) {
+    const createdAt = new Date().toISOString();
+    mockConversation.messages.push({ id: body.clientMessageId, role: 'user', content: body.message, createdAt, status: 'pending' });
+    mockConversation.messages.push({ id: `activity-${body.clientMessageId}`, role: 'activity', content: 'Checking the catalog and source list in UI simulation', createdAt });
+  }
+  mockConversation.approved = true;
+  mockConversation.status = 'working';
+  mockConversation.activity = 'Checking simulated sources';
+  return jsonResponse({ conversation: mockConversation }, 202);
+}
+
 function mockItems(elapsedSeconds: number) {
   const cycle = (elapsedSeconds % 180) / 180;
   const firstPercent = Math.min(98.4, 36.8 + cycle * 34);
@@ -189,6 +226,8 @@ export function mockUiEnabled() {
 
 export function mockUiResponse(request: Request, url: URL) {
   const path = url.pathname;
+  if (path === "/api/conversation") return request.method === 'POST' ? mockConversationPost(request) : mockConversationResponse();
+  if (path === "/api/ingest") return jsonResponse({ requests: [] });
   if (path === "/api/status") return jsonResponse(mockStatus());
   if (path === "/api/session") return jsonResponse({ configured: true, authenticated: true, user: { name: "Mock Operator" }, loginUrl: "/auth/login", logoutUrl: "/auth/logout" });
   if (path === "/api/events") {

@@ -1,13 +1,19 @@
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "fs";
 import { spawn } from "node:child_process";
+import { createHash, randomUUID } from 'node:crypto';
+import { adoptProbePayload } from './acquisition-source-probe';
+import { transferIsHeld } from './acquisition-transfer-control';
 import { aria2NetworkPolicyArgs } from "#lib/server/aria2-policy";
-import { mkdir, readdir, rename, rm, writeFile } from "fs/promises";
+import { link, mkdir, readdir, rename, rm, writeFile } from "fs/promises";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { basename, join } from "path";
 import { createSmartIntakePlan, smartIntakeConfig } from "#lib/server/smart-intake";
 import { ProgressSnapshotStore } from "#lib/server/progress-snapshots";
 import { seasonNumbersFromManifest } from "#lib/server/torrent-coverage";
+import { withManifestLock } from "./manifest-lock";
+import { safeIngestPath, type IngestFileRoute } from "./ingest-files";
+import { isProwlarrSource, resolveProwlarrSource } from './prowlarr';
 
 export const root = process.env.BATCH_DIR ?? "/media/plex/.downloads/torrent-batch";
 const ignoredPeerIps = new Set((process.env.IGNORED_PEER_IPS ?? "").split(",").map((ip) => ip.trim()).filter(Boolean));
@@ -44,6 +50,7 @@ type Item = {
   selectFiles?: number[];
   selectedPaths?: string[];
   rightsAttestedAt?: string;
+  ingest?: { requestId: string; workId: string; catalogKey: string; unitKeys: string[] };
   replacement?: {
     removeSuperseded: boolean;
   };
@@ -62,7 +69,8 @@ type Item = {
     | { strategy: "mergeRoot"; targetSubdir?: string }
     | { strategy: "routeDirectories"; routes: Array<{ sourcePath: string; destinationPath: string }> }
     | { strategy: "singleFile"; source: string; finalName: string }
-    | { strategy: "singleEpisode"; source: string; finalName: string };
+    | { strategy: "singleEpisode"; source: string; finalName: string }
+    | { strategy: "routeFiles"; files: IngestFileRoute[] };
 };
 
 type Manifest = {
@@ -79,6 +87,11 @@ type StateItem = {
   aiMetadataStatus?: string;
   aiMetadataSummary?: string;
   aiMetadataModel?: string;
+  importStartedAt?: string;
+  cancelledAt?: string;
+  removedAt?: string;
+  pausedAt?: string;
+  controlReason?: string;
 };
 
 type State = {
@@ -206,6 +219,7 @@ const streamHeartbeatMs = 30_000;
 type BuildStatusOptions = {
   includeBatchLogTail?: boolean;
   includeLogs?: boolean;
+  includeSystemTelemetry?: boolean;
 };
 
 function readJson<T>(path: string, fallback: T): T {
@@ -525,6 +539,11 @@ function extractTorrentSourceFromHtml(html: string, baseUrl: URL) {
 }
 
 async function resolveSourceUrl(sourceUrl: string, signal?: AbortSignal) {
+  if (isProwlarrSource(sourceUrl)) {
+    const source = await resolveProwlarrSource(sourceUrl, signal);
+    if ('magnetUri' in source) return { kind: 'magnet' as const, magnetUri: source.magnetUri, sourceUrl };
+    return { kind: 'torrentUrl' as const, bytes: source.bytes, filename: source.filename, sourceUrl };
+  }
   let inputUrl: URL;
   try {
     inputUrl = new URL(sourceUrl);
@@ -730,7 +749,7 @@ function formatEtaSeconds(seconds: number): string {
   return `${secs}s`;
 }
 
-function parseProgress(log: string) {
+export function parseProgress(log: string) {
   const clean = log.replace(/\x1b\[[0-9;]*[mK]/g, "");
   const lines = clean.split(/[\r\n]+/).filter(Boolean);
   const progressLines = lines.filter((line) => line.includes("[#") && line.includes("/") && line.includes("("));
@@ -893,113 +912,152 @@ async function removeItemArtifacts(item: Item) {
   if (item.torrentFile) await rm(join(root, "torrents", item.torrentFile), { force: true });
 }
 
-export async function removeTorrentItem(id: string) {
-  const manifest = readJson<Manifest>(join(root, "manifest.json"), { createdAt: new Date().toISOString(), items: [] });
-  const item = manifest.items.find((entry) => entry.id === id);
-  if (!item) throw new Error(`No torrent item found for ${id}`);
-  const killedPids = killAria2ForItem(id);
-  manifest.items = manifest.items.filter((entry) => entry.id !== id);
-  await saveManifest(manifest);
+async function retainRemovalHold(id: string) {
+  const directory = join(root, 'control', 'hold');
+  await mkdir(directory, { recursive: true });
+  const path = join(directory, id);
+  const existing = readJson<any>(path, null);
+  if (existing && existing.kind !== 'operator-remove') throw new Error('This transfer is held by another operation');
+  if (existing) return;
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  await writeFile(temporary, JSON.stringify({ kind: 'operator-remove', operation: `remove-${randomUUID()}`, removedAt: new Date().toISOString() }), { mode: 0o600 });
+  await rename(temporary, path);
+}
 
-  const state = readJson<State>(join(root, "state.json"), { items: {} });
-  if (!state.items) state.items = {};
-  delete state.items[id];
-  if (state.currentItemId === id) state.currentItemId = null;
+/** Only a new validated enqueue can release an intentional removal. The runner never clears it. */
+async function releaseRemovalForApprovedEnqueue(id: string) {
+  const path = join(root, 'control', 'hold', id);
+  if (readJson<any>(path, null)?.kind !== 'operator-remove') return;
+  const state = readJson<State>(join(root, 'state.json'), { items: {} });
+  state.items ||= {};
+  state.items[id] = { status: 'pending', controlReason: 'Explicitly queued again after intentional removal' };
   await saveState(state);
-  await removeItemArtifacts(item);
-  progressSnapshots.delete(id);
+  await rm(path, { force: true });
+}
 
-  for (const [key, peer] of peerHistory.entries()) {
-    if (peer.itemId === id || key.startsWith(`${id}:`)) peerHistory.delete(key);
-  }
+export async function removeTorrentItem(id: string) {
+  return withManifestLock(root, async () => {
+    const manifest = readJson<Manifest>(join(root, "manifest.json"), { createdAt: new Date().toISOString(), items: [] });
+    const item = manifest.items.find((entry) => entry.id === id);
+    if (!item) throw new Error(`No torrent item found for ${id}`);
+    const priorState = readJson<State>(join(root, 'state.json'), {items:{}}).items?.[id];
+    const removalHold = readJson<any>(join(root, 'control', 'hold', id), null);
+    if (removalHold && removalHold.kind !== 'operator-remove' || priorState?.status === 'organizing' || priorState?.importStartedAt) throw new Error('This transfer is held or recovering an import; finish that operation before removing it');
+    // The runner may still hold a pre-removal manifest snapshot. Publish a durable stop
+    // before erasing queue state so that snapshot can never become fresh download intent.
+    await retainRemovalHold(id);
+    const killedPids = killAria2ForItem(id);
+    manifest.items = manifest.items.filter((entry) => entry.id !== id);
+    await saveManifest(manifest);
 
-  return { ok: true, item, killedPids };
+    const state = readJson<State>(join(root, "state.json"), { items: {} });
+    if (!state.items) state.items = {};
+    const removedAt = new Date().toISOString();
+    state.items[id] = { status: 'failed', cancelledAt: removedAt, removedAt, error: 'Intentionally removed from Torplex' };
+    if (state.currentItemId === id) state.currentItemId = null;
+    await saveState(state);
+    await removeItemArtifacts(item);
+    progressSnapshots.delete(id);
+
+    for (const [key, peer] of peerHistory.entries()) {
+      if (peer.itemId === id || key.startsWith(`${id}:`)) peerHistory.delete(key);
+    }
+
+    return { ok: true, item, killedPids };
+  });
 }
 
 export async function clearCompletedItems() {
-  const manifest = readJson<Manifest>(join(root, "manifest.json"), { createdAt: new Date().toISOString(), items: [] });
-  const state = readJson<State>(join(root, "state.json"), { items: {} });
-  const stateItems = state.items ?? {};
-  const completed = manifest.items.filter((item) => stateItems[item.id]?.status === "completed");
-  if (!completed.length) return { ok: true, cleared: 0, items: [] };
+  return withManifestLock(root, async () => {
+    const manifest = readJson<Manifest>(join(root, "manifest.json"), { createdAt: new Date().toISOString(), items: [] });
+    const state = readJson<State>(join(root, "state.json"), { items: {} });
+    const stateItems = state.items ?? {};
+    const completed = manifest.items.filter((item) => stateItems[item.id]?.status === "completed");
+    if (!completed.length) return { ok: true, cleared: 0, items: [] };
 
-  const completedIds = new Set(completed.map((item) => item.id));
-  manifest.items = manifest.items.filter((item) => !completedIds.has(item.id));
-  await saveManifest(manifest);
+    // Clearing fulfilled rows must not turn a cached scheduler snapshot into a pending download.
+    for (const item of completed) await retainRemovalHold(item.id);
+    const completedIds = new Set(completed.map((item) => item.id));
+    manifest.items = manifest.items.filter((item) => !completedIds.has(item.id));
+    await saveManifest(manifest);
 
-  state.items = { ...stateItems };
-  for (const id of completedIds) delete state.items[id];
-  if (state.currentItemId && completedIds.has(state.currentItemId)) state.currentItemId = null;
-  await saveState(state);
+    state.items = { ...stateItems };
+    for (const id of completedIds) state.items[id] = { ...stateItems[id], status: 'completed', removedAt: new Date().toISOString() };
+    if (state.currentItemId && completedIds.has(state.currentItemId)) state.currentItemId = null;
+    await saveState(state);
 
-  for (const item of completed) {
-    progressSnapshots.delete(item.id);
-    await rm(join(root, "logs", `${item.id}.log`), { force: true });
-    if (item.torrentFile) await rm(join(root, "torrents", item.torrentFile), { force: true });
-  }
+    for (const item of completed) {
+      progressSnapshots.delete(item.id);
+      await rm(join(root, "logs", `${item.id}.log`), { force: true });
+      if (item.torrentFile) await rm(join(root, "torrents", item.torrentFile), { force: true });
+    }
 
-  return { ok: true, cleared: completed.length, items: completed };
+    return { ok: true, cleared: completed.length, items: completed };
+  });
 }
 
 export async function reorderQueueItems(ids: unknown) {
-  if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string" || !id.trim())) {
-    throw new Error("Queue order must be an array of item ids");
-  }
-
-  const requestedIds = ids.map((id) => id.trim());
-  if (new Set(requestedIds).size !== requestedIds.length) throw new Error("Queue order contains duplicate item ids");
-
-  const manifest = readJson<Manifest>(join(root, "manifest.json"), { createdAt: new Date().toISOString(), items: [] });
-  const state = readJson<State>(join(root, "state.json"), { items: {} });
-  const stateItems = state.items ?? {};
-  const queueItems = manifest.items.filter((item) => {
-    const status = stateItems[item.id]?.status ?? "pending";
-    return status === "active" || status === "organizing" || status === "pending";
-  });
-  const queueIds = queueItems.map((item) => item.id);
-  const requestedSet = new Set(requestedIds);
-
-  if (requestedIds.length !== queueIds.length || queueIds.some((id) => !requestedSet.has(id))) {
-    throw new Error("The queue changed; refresh and try again");
-  }
-
-  const runningItems = queueItems.filter((item) => {
-    const status = stateItems[item.id]?.status;
-    return status === "active" || status === "organizing";
-  });
-  const desiredRunningIds = new Set(requestedIds.slice(0, runningItems.length));
-  const preemptedItems = runningItems.filter((item) => !desiredRunningIds.has(item.id));
-  if (preemptedItems.some((item) => stateItems[item.id]?.status === "organizing")) {
-    throw new Error("An item is being organized; wait for it to finish before changing the active priority");
-  }
-
-  const processItems = aria2ProcessItems();
-  for (const item of preemptedItems) {
-    if (![...processItems.values()].includes(item.id)) {
-      throw new Error(`The active process for ${item.title} changed; refresh and try again`);
+  return withManifestLock(root, async () => {
+    if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string" || !id.trim())) {
+      throw new Error("Queue order must be an array of item ids");
     }
-  }
 
-  const queueById = new Map(queueItems.map((item) => [item.id, item]));
-  const reordered = requestedIds.map((id) => queueById.get(id)!);
-  const queueSet = new Set(queueIds);
-  let queueIndex = 0;
-  manifest.items = manifest.items.map((item) => (queueSet.has(item.id) ? reordered[queueIndex++] : item));
+    const requestedIds = ids.map((id) => id.trim());
+    if (new Set(requestedIds).size !== requestedIds.length) throw new Error("Queue order contains duplicate item ids");
 
-  const preemptDir = join(root, "control", "preempt");
-  if (preemptedItems.length) {
-    await mkdir(preemptDir, { recursive: true });
-    for (const item of preemptedItems) await writeFile(join(preemptDir, item.id), new Date().toISOString());
-  }
-  try {
-    await saveManifest(manifest);
-  } catch (error) {
-    for (const item of preemptedItems) await rm(join(preemptDir, item.id), { force: true });
-    throw error;
-  }
-  for (const item of preemptedItems) killAria2ForItem(item.id);
+    const manifest = readJson<Manifest>(join(root, "manifest.json"), { createdAt: new Date().toISOString(), items: [] });
+    const state = readJson<State>(join(root, "state.json"), { items: {} });
+    const stateItems = state.items ?? {};
+    if (manifest.items.some(item=>transferIsHeld(root,item.id) || stateItems[item.id]?.importStartedAt)) throw new Error('A transfer handoff, pause or import recovery is in progress; wait before reordering the queue');
+    const queueItems = manifest.items.filter((item) => {
+      const status = stateItems[item.id]?.status ?? "pending";
+      return status === "active" || status === "organizing" || status === "pending";
+    });
+    const queueIds = queueItems.map((item) => item.id);
+    const requestedSet = new Set(requestedIds);
 
-  return { ok: true, ids: requestedIds, preemptedIds: preemptedItems.map((item) => item.id) };
+    if (requestedIds.length !== queueIds.length || queueIds.some((id) => !requestedSet.has(id))) {
+      throw new Error("The queue changed; refresh and try again");
+    }
+
+    const runningItems = queueItems.filter((item) => {
+      const status = stateItems[item.id]?.status;
+      return status === "active" || status === "organizing";
+    });
+    const desiredRunningIds = new Set(requestedIds.slice(0, runningItems.length));
+    const preemptedItems = runningItems.filter((item) => !desiredRunningIds.has(item.id));
+    if (preemptedItems.some((item) => stateItems[item.id]?.status === "organizing")) {
+      throw new Error("An item is being organized; wait for it to finish before changing the active priority");
+    }
+
+    const processItems = aria2ProcessItems();
+    for (const item of preemptedItems) {
+      if (![...processItems.values()].includes(item.id)) {
+        throw new Error(`The active process for ${item.title} changed; refresh and try again`);
+      }
+    }
+
+    const queueById = new Map(queueItems.map((item) => [item.id, item]));
+    const reordered = requestedIds.map((id) => queueById.get(id)!);
+    const queueSet = new Set(queueIds);
+    let queueIndex = 0;
+    manifest.items = manifest.items.map((item) => (queueSet.has(item.id) ? reordered[queueIndex++] : item));
+
+    const preemptDir = join(root, "control", "preempt");
+    if (preemptedItems.length) {
+      await mkdir(preemptDir, { recursive: true });
+      for (const item of preemptedItems) await writeFile(join(preemptDir, item.id), new Date().toISOString());
+    }
+    try {
+      await saveManifest(manifest);
+    } catch (error) {
+      for (const item of preemptedItems) await rm(join(preemptDir, item.id), { force: true });
+      throw error;
+    }
+    for (const item of preemptedItems) killAria2ForItem(item.id);
+
+    return { ok: true, ids: requestedIds, preemptedIds: preemptedItems.map((item) => item.id) };
+  });
 }
 
 function peerKey(peer: Pick<Peer, "ip" | "port" | "pid" | "itemId">) {
@@ -1392,8 +1450,16 @@ export async function buildStatus(options: BuildStatusOptions = {}) {
   const items = manifest.items.map((item) => {
     const itemState = stateItems[item.id] ?? {};
     const destinationExists = existsSync(item.destination.path);
-    const recordedStatus = itemState.status ?? "pending";
-    const status = recordedStatus === "completed" && !destinationExists ? "pending" : recordedStatus;
+    // Completion records fulfilled intent; deleting media later does not queue it again.
+    const status = itemState.status ?? "pending";
+    const holdPath = join(root, "control", "hold", item.id);
+    const held = status === "pending" && existsSync(holdPath);
+    const hold = held ? readJson<{ kind?: string } | null>(holdPath, null) : null;
+    const queueState: "queued" | "paused" | "held" | undefined = status !== "pending" ? undefined
+      : !held ? "queued" : hold?.kind === "operator-pause" ? "paused" : "held";
+    const queueReason = queueState === "queued" ? "Waiting for an available download slot"
+      : queueState === "paused" ? "Paused by request"
+      : queueState === "held" ? "Waiting for a download change to finish" : undefined;
     const hasPartialDownload = status === "pending" && existsSync(join(root, "staging", item.id));
     const shouldReadProgressLog = status === "active" || status === "organizing" || status === "failed" || hasPartialDownload;
     const currentProgress = shouldReadProgressLog
@@ -1403,7 +1469,7 @@ export async function buildStatus(options: BuildStatusOptions = {}) {
         : pendingProgress(item.totalBytes);
     const retainProgress = status !== "completed" && (hasPartialDownload || status === "active" || status === "organizing" || status === "failed");
     const retainedProgress = progressSnapshots.reconcile(item.id, item.totalBytes, currentProgress, retainProgress);
-    const progress = status === "pending" && retainedProgress.downloadedBytes > 0
+    const progress = status === "pending"
       ? { ...retainedProgress, rate: "", eta: "", connections: 0, seeders: 0, phase: "waiting" }
       : retainedProgress;
     const effectiveTotalBytes = item.totalBytes || progress.totalBytes;
@@ -1421,6 +1487,10 @@ export async function buildStatus(options: BuildStatusOptions = {}) {
       ...item,
       totalBytes: effectiveTotalBytes,
       status,
+      queueState,
+      queueReason,
+      pausedAt: itemState.pausedAt,
+      controlReason: itemState.controlReason,
       startedAt: itemState.startedAt,
       completedAt: itemState.completedAt,
       failedAt: itemState.failedAt,
@@ -1434,7 +1504,9 @@ export async function buildStatus(options: BuildStatusOptions = {}) {
   });
 
   const totalBytes = items.reduce((sum, item) => sum + (item.totalBytes || item.progress.totalBytes), 0);
-  const swarm = await swarmPeers({ connections: activeConnections, seeders: activeSeeders });
+  const swarm = options.includeSystemTelemetry === false
+    ? {...peerSnapshot,peers:Date.now()-lastPeerRefresh<peerRefreshMs?peerSnapshot.peers:[]}
+    : await swarmPeers({ connections: activeConnections, seeders: activeSeeders });
   const socketRateByItem = new Map<string, number>();
   for (const peer of swarm.peers) {
     if (!peer.active || !peer.itemId) continue;
@@ -1442,7 +1514,8 @@ export async function buildStatus(options: BuildStatusOptions = {}) {
   }
   const enrichedItems = items.map((item) => {
     const parsedRate = parseRateBytesPerSecond(item.progress.rate);
-    const effectiveRate = Math.max(parsedRate, socketRateByItem.get(item.id) || 0);
+    // A recent socket sample must not make a governor-queued or held transfer look active.
+    const effectiveRate = item.status === "pending" ? 0 : Math.max(parsedRate, socketRateByItem.get(item.id) || 0);
     if (item.status === "active" || item.status === "organizing") activeRateBytesPerSecond += effectiveRate;
     return {
       ...item,
@@ -1476,7 +1549,9 @@ export async function buildStatus(options: BuildStatusOptions = {}) {
       activeConnections,
       activeSeeders,
     },
-    disk: await diskUsage(),
+    disk: options.includeSystemTelemetry === false
+      ? diskUsageCache?.value || {filesystem:'',size:'',used:'',available:'',usePercent:'',mount:''}
+      : await diskUsage(),
     swarm,
     items: enrichedItems,
     logs: includeLogs ? await listLogs() : [],
@@ -1496,7 +1571,7 @@ function streamFingerprint(status: Awaited<ReturnType<typeof buildStatus>>) {
 let streamStatusCache: { createdAt: number; value: Awaited<ReturnType<typeof buildStatus>> } | null = null;
 let streamStatusPromise: Promise<Awaited<ReturnType<typeof buildStatus>>> | null = null;
 
-async function buildStreamStatus() {
+export async function buildStreamStatus() {
   if (streamStatusCache && Date.now() - streamStatusCache.createdAt < 750) return streamStatusCache.value;
   if (!streamStatusPromise) {
     streamStatusPromise = buildStatus({ includeBatchLogTail: false, includeLogs: false })
@@ -1792,13 +1867,16 @@ async function persistPreparedItems(manifest: Manifest, prepared: PreparedTorren
   if (writes.length) await mkdir(torrentDir, { recursive: true });
   for (const write of writes) {
     const destination = join(torrentDir, write.filename);
-    if (existsSync(destination)) throw new Error(`Torrent descriptor already exists: ${write.filename}`);
+    if (existsSync(destination) && !Buffer.from(readFileSync(destination)).equals(Buffer.from(write.bytes))) throw new Error(`Torrent descriptor already exists with different contents: ${write.filename}`);
   }
   const written: string[] = [];
   try {
     for (const write of writes) {
       const destination = join(torrentDir, write.filename);
-      await writeFile(destination, write.bytes, { flag: "wx" });
+      if (existsSync(destination)) continue; // Byte-identical orphan from a crash before manifest publication.
+      const temporary=join(torrentDir,`.${write.filename}.${randomUUID()}.tmp`);
+      try { await writeFile(temporary,write.bytes,{flag:'wx',mode:0o600});await link(temporary,destination); }
+      finally { await rm(temporary,{force:true}); }
       written.push(destination);
     }
     manifest.items.push(...prepared.map(({ item }) => item));
@@ -1810,14 +1888,16 @@ async function persistPreparedItems(manifest: Manifest, prepared: PreparedTorren
 }
 
 export async function addTorrentUpload(req: Request) {
-  const form = await req.formData();
-  if (!formBool(form, "rightsConfirmed")) {
-    throw new Error("Confirm that you have the rights to download this content");
-  }
-  const manifest = readJson<Manifest>(join(root, "manifest.json"), { createdAt: new Date().toISOString(), items: [] });
-  const prepared = await prepareTorrentItem(form, manifest.items);
-  await persistPreparedItems(manifest, [prepared]);
-  return Response.json({ ok: true, item: prepared.item, restartMessage: "Queued; runner will pick it up automatically" }, { headers: { "cache-control": "no-store" } });
+  return withManifestLock(root, async () => {
+    const form = await req.formData();
+    if (!formBool(form, "rightsConfirmed")) {
+      throw new Error("Confirm that you have the rights to download this content");
+    }
+    const manifest = readJson<Manifest>(join(root, "manifest.json"), { createdAt: new Date().toISOString(), items: [] });
+    const prepared = await prepareTorrentItem(form, manifest.items);
+    await persistPreparedItems(manifest, [prepared]);
+    return Response.json({ ok: true, item: prepared.item, restartMessage: "Queued; runner will pick it up automatically" }, { headers: { "cache-control": "no-store" } });
+  });
 }
 
 type BulkIntakeEntry = {
@@ -1843,36 +1923,38 @@ function bulkEntryForm(entry: BulkIntakeEntry, upload: FormDataEntryValue | null
 }
 
 export async function addTorrentBatch(req: Request) {
-  const form = await req.formData();
-  if (!formBool(form, "rightsConfirmed")) {
-    throw new Error("Confirm that you have the rights to download every item in this batch");
-  }
-  const rawItems = formString(form, "items");
-  let entries: BulkIntakeEntry[];
-  try {
-    entries = JSON.parse(rawItems) as BulkIntakeEntry[];
-  } catch {
-    throw new Error("Bulk intake data is invalid");
-  }
-  if (!Array.isArray(entries) || !entries.length || entries.length > 40) {
-    throw new Error("A batch must contain between 1 and 40 items");
-  }
-  if (entries.some((entry) => !entry || typeof entry.clientId !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(entry.clientId))) {
-    throw new Error("Bulk intake item identifiers are invalid");
-  }
-  const manifest = readJson<Manifest>(join(root, "manifest.json"), { createdAt: new Date().toISOString(), items: [] });
-  const prepared = await Promise.all(entries.map((entry) => {
-    const upload = form.get(`torrent:${entry.clientId}`);
-    if (!entry.sourceUrl && !(upload instanceof File && upload.name)) throw new Error("Every batch item needs a source");
-    return prepareTorrentItem(bulkEntryForm(entry, upload), manifest.items);
-  }));
-  assertUniquePreparedItems(prepared);
-  await persistPreparedItems(manifest, prepared);
-  return Response.json({
-    ok: true,
-    items: prepared.map(({ item }) => item),
-    restartMessage: `Queued ${prepared.length} item${prepared.length === 1 ? "" : "s"}; runner will pick them up automatically`,
-  }, { headers: { "cache-control": "no-store" } });
+  return withManifestLock(root, async () => {
+    const form = await req.formData();
+    if (!formBool(form, "rightsConfirmed")) {
+      throw new Error("Confirm that you have the rights to download every item in this batch");
+    }
+    const rawItems = formString(form, "items");
+    let entries: BulkIntakeEntry[];
+    try {
+      entries = JSON.parse(rawItems) as BulkIntakeEntry[];
+    } catch {
+      throw new Error("Bulk intake data is invalid");
+    }
+    if (!Array.isArray(entries) || !entries.length || entries.length > 40) {
+      throw new Error("A batch must contain between 1 and 40 items");
+    }
+    if (entries.some((entry) => !entry || typeof entry.clientId !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(entry.clientId))) {
+      throw new Error("Bulk intake item identifiers are invalid");
+    }
+    const manifest = readJson<Manifest>(join(root, "manifest.json"), { createdAt: new Date().toISOString(), items: [] });
+    const prepared = await Promise.all(entries.map((entry) => {
+      const upload = form.get(`torrent:${entry.clientId}`);
+      if (!entry.sourceUrl && !(upload instanceof File && upload.name)) throw new Error("Every batch item needs a source");
+      return prepareTorrentItem(bulkEntryForm(entry, upload), manifest.items);
+    }));
+    assertUniquePreparedItems(prepared);
+    await persistPreparedItems(manifest, prepared);
+    return Response.json({
+      ok: true,
+      items: prepared.map(({ item }) => item),
+      restartMessage: `Queued ${prepared.length} item${prepared.length === 1 ? "" : "s"}; runner will pick them up automatically`,
+    }, { headers: { "cache-control": "no-store" } });
+  });
 }
 
 type StatusSubscriber = {
@@ -1958,5 +2040,91 @@ export function statusStream() {
     cancel() {
       if (subscriber) removeStatusSubscriber(subscriber);
     },
+  });
+}
+
+export async function inspectIngestSource(sourceUrl: string, signal?: AbortSignal) {
+  const source = sourceUrl.toLowerCase().startsWith("magnet:")
+    ? { kind: "magnet" as const, magnetUri: sourceUrl }
+    : await resolveSourceUrl(sourceUrl, signal);
+  return (await metadataForSource(source, { signal })).metadata;
+}
+
+/** Materialize exactly the descriptor used for a bounded probe. Never expose tracker URLs in tool results. */
+export async function prepareIngestProbeSource(sourceUrl: string, signal?: AbortSignal) {
+  const source = sourceUrl.toLowerCase().startsWith('magnet:')
+    ? { kind: 'magnet' as const, magnetUri: sourceUrl }
+    : await resolveSourceUrl(sourceUrl, signal);
+  const { metadata } = await metadataForSource(source, { signal });
+  const bytes = source.kind === 'magnet'
+    ? readFileSync(join(root, 'torrent-metadata', magnetMetadata(source.magnetUri).hash.toLowerCase(), 'metadata.torrent'))
+    : source.bytes;
+  const fingerprint = createHash('sha256').update(bytes).digest('hex');
+  const directory = join(root, 'source-probes', fingerprint);
+  await mkdir(directory, { recursive: true });
+  const torrentPath = join(directory, 'source.torrent');
+  await writeFile(torrentPath, bytes, { mode: 0o600 });
+  return { metadata, fingerprint, torrentPath };
+}
+
+export async function enqueueIngestSource(input: {
+  id: string; requestId: string; workId: string; catalogKey: string; title: string; mediaType: "movie" | "show";
+  sourceUrl: string; destinationPath: string; unitKeys: string[]; approvedAt: string;
+  selectedFiles: number[]; routes: IngestFileRoute[];
+  expectedTorrentFingerprint?: string;
+}, signal?: AbortSignal) {
+  if (!input.approvedAt || !input.unitKeys.length || !input.routes.length) throw new Error("An approved catalog scope is required");
+  if (!/^[a-z0-9-]{1,100}$/i.test(input.id)) throw new Error("Invalid queue identifier");
+  const allowedRoot = input.mediaType === "movie" ? moviesDir : tvDir;
+  if (!input.destinationPath.startsWith(`${allowedRoot}/`) || input.destinationPath.slice(allowedRoot.length + 1).includes("/")) throw new Error("Invalid catalog destination");
+  safeIngestPath(input.destinationPath.slice(allowedRoot.length + 1));
+  const source = input.sourceUrl.toLowerCase().startsWith("magnet:")
+    ? { kind: "magnet" as const, magnetUri: input.sourceUrl }
+    : await resolveSourceUrl(input.sourceUrl, signal);
+  const { metadata } = await metadataForSource(source, { signal });
+  const descriptor = source.kind === 'magnet'
+    ? readFileSync(join(root, 'torrent-metadata', magnetMetadata(source.magnetUri).hash.toLowerCase(), 'metadata.torrent'))
+    : source.bytes;
+  const fingerprint = createHash('sha256').update(descriptor).digest('hex');
+  if (input.expectedTorrentFingerprint && fingerprint !== input.expectedTorrentFingerprint) throw new Error('The source descriptor changed after probing; inspect it again before queueing');
+  safeIngestPath(metadata.payloadName);
+  if (metadata.payloadName.includes("/")) throw new Error("Invalid torrent payload root");
+  const selected = metadata.files.filter((file) => input.selectedFiles.includes(file.index));
+  if (selected.length !== input.selectedFiles.length || selected.some((file) => riskyTorrentFilePattern.test(file.path))) throw new Error("Invalid or unsafe catalog file selection");
+  for (const route of input.routes) {
+    safeIngestPath(route.sourcePath);
+    safeIngestPath(route.relativeDestination);
+    if (!selected.some((file) => file.path === route.sourcePath && file.length === route.length)) throw new Error("Catalog route does not match torrent metadata");
+  }
+  if (new Set(input.routes.map((route) => route.relativeDestination)).size !== input.routes.length) throw new Error("Catalog routes collide");
+  if (signal?.aborted) throw signal.reason;
+  // Do not hold the global manifest lock while waiting for an in-flight bounded probe to flush.
+  // Its queue item is still unpublished, and adoption never overwrites existing staging.
+  await adoptProbePayload(root, fingerprint, input.id);
+  return withManifestLock(root, async () => {
+    if (signal?.aborted) throw signal.reason;
+    const manifest = readJson<Manifest>(join(root, "manifest.json"), { createdAt: new Date().toISOString(), items: [] });
+    const existing = manifest.items.find((item) => item.id === input.id);
+    if (existing) {
+      if (existing.sourceUrl !== input.sourceUrl || existing.ingest?.catalogKey !== input.catalogKey
+        || JSON.stringify(existing.ingest?.unitKeys) !== JSON.stringify(input.unitKeys)) throw new Error('Queue identifier is already used by a different source or catalog scope');
+      await releaseRemovalForApprovedEnqueue(input.id);
+      return existing;
+    }
+    const filename = `${input.id}.torrent`;
+    const item: Item = {
+      id: input.id, title: input.title, sourceUrl: input.sourceUrl,
+      ...(source.kind === "magnet" ? { magnetUri: source.magnetUri } : { torrentFile: filename }),
+      payloadName: metadata.payloadName, totalBytes: selected.reduce((sum, file) => sum + file.length, 0), fileCount: selected.length,
+      selectFiles: input.selectedFiles, selectedPaths: selected.map((file) => file.path), rightsAttestedAt: input.approvedAt,
+      ingest: { requestId: input.requestId, workId: input.workId, catalogKey: input.catalogKey, unitKeys: input.unitKeys },
+      destination: { type: input.mediaType, path: input.destinationPath },
+      organize: { strategy: "routeFiles", files: input.routes },
+      postDownload: { verifyStreams: true, scanForMalware: true, ensureEnglishSubtitles: true,
+        verifyCanonicalMetadata: true, verifyArtwork: true, validateMetadataWithAi: false, refreshPlex: true },
+    };
+    await persistPreparedItems(manifest, [{ item, ...(source.kind === "magnet" ? {} : { torrentWrite: { filename, bytes: source.bytes } }) }]);
+    await releaseRemovalForApprovedEnqueue(input.id);
+    return item;
   });
 }

@@ -3,6 +3,8 @@ import { sveltekit } from "@sveltejs/kit/vite";
 import { defineConfig } from "vite";
 
 export default defineConfig({
+  // Deploy the same tested server artifact without relying on the host's framework version.
+  ssr: { noExternal: true },
   plugins: [
     sveltekit({
       adapter: adapter(),

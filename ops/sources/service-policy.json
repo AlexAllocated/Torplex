@@ -1,0 +1,16 @@
+{
+  "NoNewPrivileges": true,
+  "ProtectSystem": "strict",
+  "ProtectHome": true,
+  "PrivateTmp": true,
+  "PrivateDevices": true,
+  "ProtectKernelTunables": true,
+  "ProtectKernelModules": true,
+  "ProtectControlGroups": true,
+  "RestrictSUIDSGID": true,
+  "LockPersonality": true,
+  "RestrictAddressFamilies": ["AF_UNIX", "AF_INET", "AF_INET6", "AF_NETLINK"],
+  "CapabilityBoundingSet": "",
+  "UMask": "0077",
+  "InaccessiblePaths": ["/media", "/opt/torplex", "/var/lib/torplex", "/var/lib/torplex-ai", "/var/lib/plex", "-/var/run/nscd"]
+}

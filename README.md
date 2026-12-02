@@ -1,6 +1,6 @@
 # Torplex
 
-Torplex is a SvelteKit and Bun LCARS operations console for managing a Plex-oriented torrent intake queue. Find with AI is its primary acquisition workflow, backed by a manual source-control workspace, real-time transfer operations, disk and queue telemetry, Plex refresh hooks, and a tactical swarm map showing peer locations and transfer rates.
+Torplex is a SvelteKit and Bun LCARS operations console for managing a Plex-oriented torrent intake queue. One persistent AI conversation drives its acquisition workflow, backed by real-time transfer operations, disk and queue telemetry, Plex refresh hooks, and a tactical swarm map showing peer locations and transfer rates.
 
 ## Interface Systems
 
@@ -8,16 +8,20 @@ Torplex includes Galaxy Class and Intrepid Class LCARS displays. The Intrepid im
 
 TheLCARS and the panel archive are independent fan references, not official Paramount design specifications. Torplex preserves green and red operational state colors where clarity and safety take priority over decorative palette assignments.
 
-Torplex does not provide media. It manages `.torrent` files, magnet links, direct `.torrent` URLs, and pages containing an extractable torrent source. An optional search integration can query administrator-installed qBittorrent Nova plugins and use an OpenAI model to build a reviewable multi-title proposal. Use every intake path only with media you have the legal right to download and store.
+Torplex does not provide media. It manages `.torrent` files, magnet links, direct `.torrent` URLs, and pages containing an extractable torrent source. An optional search integration can query administrator-installed qBittorrent Nova plugins and use an OpenAI model to resolve an approved request into a catalog and fill its missing media. Use every intake path only with media you have the legal right to download and store.
 
 ## What It Does
 
 - Serves a real-time dashboard over server-sent events.
-- Lets an authenticated user build a batch from `.torrent` uploads, magnet links, direct `.torrent` URLs, or pages containing an extractable torrent source.
-- Optionally turns a natural-language collection request into a reviewable list using explicitly configured qBittorrent Nova search plugins.
-- Inspects complete torrent metadata and lets the user select individual files or folders before downloading.
-- Optionally runs a constrained OpenAI Smart Setup plan automatically after source inspection to fill the same visible selection, routing, and verification controls available manually.
-- Requires a rights attestation before a provider search and a separate attestation before any reviewed batch is queued.
+- Keeps one persistent conversation for new downloads, updates, questions, and source replacements. Follow-up messages steer active work at tool boundaries; approval carries forward.
+- Streams assistant text, records tool activity, and preserves the conversation and work after browser reloads. Stop pauses AI work while queued downloads continue.
+- Builds an episode checklist from a matching catalog and checks actual Plex episodes before searching.
+- Uses configured qBittorrent Nova plugins to find series packs, season packs, or individual episodes.
+- Inspects actual torrent file manifests in batches, distinguishes unknown quality from known incompatibility, and checks selected files against playback preferences.
+- Runs bounded transfer trials to measure throughput and connected seeders, probes partial video headers when available, and reuses trial bytes when queueing.
+- Replaces stalled sources through a durable runner-owned handoff that preserves partial data and catalog associations.
+- Selects only missing approved media and routes files with canonical Plex names.
+- Persists requests, retries unavailable sources, recovers after restart, and reports gaps until every requested episode is verified in Plex.
 - Rejects executable and script payloads and requires a clean ClamAV scan before downloaded files leave staging; there is no UI or API bypass.
 - Stores queue state in a runtime `manifest.json`.
 - Runs a long-lived downloader worker that picks up new queue entries without restart.
@@ -106,7 +110,7 @@ Open the app at:
 http://SERVER_IP:8787
 ```
 
-Enter an acquisition directive in the operations console or open `/add` directly to use Find with AI. The adjacent **Source control** mode accepts manually supplied files, magnets, and links. Both workflows use normal page scrolling so proposals, bulk sources, file manifests, Smart Setup results, and final review remain usable on phones and desktop browsers.
+Use the conversation above the downloads table. Approve automatic downloads once, then send requests and follow-ups in the same chat, including while the AI is working. `/add` redirects here. Tool activity is collapsible; shows expand into seasons and episodes while active sources retain their tactical-map glyphs. Cancelled and superseded research cards are hidden. Stop affects AI work; individual download controls are separate.
 
 By default, Torplex requires password login for the dashboard, status API, live event stream, and torrent uploads. For local-only experiments, set `AUTH_REQUIRED=false`.
 
@@ -178,20 +182,38 @@ Smart Setup is optional. Without an API key, the normal torrent inspector, per-f
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `OPENAI_API_KEY` | empty | Enables Smart Setup. Keep the value in an ignored `.env` or service credential file; never commit it. |
-| `TORPLEX_AI_MODEL` | `gpt-5.6-terra` | OpenAI model used for structured intake plans. |
+| `TORPLEX_AI_BACKEND` | legacy API | Set `codex` to use the isolated, subscription-authenticated COMPUTER worker. There is no API fallback in this mode. See [worker setup](ops/codex/README.md). |
+| `TORPLEX_CODEX_SOCKET` | empty | Private app-server Unix socket, normally `/run/torplex-codex/app-server.sock`. Never expose it to the browser or network. |
+| `TORPLEX_CODEX_BROKER_SOCKET` | `/run/torplex-ai/broker.sock` | Scoped media command socket; available only during a user-authorized AI turn. |
+| `TORPLEX_CODEX_MODEL` | `gpt-6.1-sol` | Codex conversation model, with high reasoning. |
+| `CODEX_WORKSPACE` | `/workspace` | Workspace path inside the isolated worker. |
+| `OPENAI_API_KEY` | empty | Optional legacy API backend only. Codex mode uses its own ChatGPT login and does not need this key. |
+| `TORPLEX_AI_MODEL` | `gpt-6.1-sol` | OpenAI model for the media conversation and intake. |
+| `TORPLEX_AI_REASONING_EFFORT` | `high` | Reasoning effort for conversation and intake calls. |
+| `TORPLEX_AI_MAX_CALLS_PER_TURN` | `80` | Paid-call ceiling per explicitly authorized turn; hitting it preserves progress and pauses for the user. |
 | `TORPLEX_METADATA_AI_MODEL` | value of `TORPLEX_AI_MODEL` | Optional OpenAI model override for post-download metadata curation. |
 | `TORPLEX_AI_EXTRA_INSTRUCTIONS` | empty | Optional installation-wide rules appended to Torplex's built-in planning policy. |
+| `TORPLEX_FFPROBE_BIN` | `ffprobe` | Binary used to inspect partial video headers during bounded source trials. |
 
-The intake workspace also accepts per-torrent **Additional instructions**. Those instructions are appended to the fixed Torplex policy; they do not replace its path, selection, validation, or review requirements.
+Send additional instructions as follow-up messages in the conversation. They steer ongoing work while preserving path, selection, and import validation.
 
 Smart Setup runs once automatically when source inspection succeeds. It sends the torrent filename, payload name, file paths, file sizes, automatic suggestions, configured media roots, and any additional instructions to the OpenAI API. It does not send media bytes. The model returns a draft that fills the same visible controls a user can edit manually; the button remains available for an intentional rerun. Torplex validates all selected indexes and destinations server-side before queueing.
 
 Smart Setup only prepares a reviewable plan and does not require an attestation. Queue submission remains disabled until the user confirms that they have the rights or authorization needed for the selected content, and Torplex records that attestation timestamp in the queue manifest. This feature is not a substitute for determining whether a download is permitted in the user's jurisdiction or under applicable service terms.
 
+### Managed torrent sources
+
+Prowlarr can manage the torrent indexers used by COMPUTER. Configure `TORPLEX_PROWLARR_URL` (for example `http://127.0.0.1:9696`) and `TORPLEX_PROWLARR_API_KEY` in the web service's private environment. Torplex queries enabled torrent indexers individually with bounded timeouts, returns source health alongside results, and preserves partial results when an indexer fails. Prowlarr manages search only: inspection, selected-file routing, the existing download queue, and the HDD governor remain in Torplex. Usenet is not enabled.
+
+`TORPLEX_PROWLARR_TIMEOUT_MS` defaults to 25000 (1–60 seconds) and `TORPLEX_PROWLARR_CONCURRENCY` defaults to 3 (1–4). Unsupported legacy sites can remain in the explicit `TORPLEX_PROWLARR_FALLBACK_PLUGINS` allowlist. With Prowlarr configured, `TORPLEX_SEARCH_PLUGINS` is not automatically searched too, avoiding duplicate requests to managed sites. Without Prowlarr, the existing Nova setup works unchanged.
+
+Search health and candidates are saved together for up to one hour; partial failures are retried after one minute when another search is requested. This does not schedule background searches. Change `TORPLEX_SEARCH_GENERATION` after changing Prowlarr indexers to invalidate cached results without deleting acquisition progress. Download links that need Prowlarr authentication are stored privately under `$BATCH_DIR/prowlarr-sources`; candidates and AI tool responses contain opaque references instead of API keys. These records must survive restarts. The optional `TORPLEX_PROWLARR_SOURCE_DIR` overrides that path.
+
+See [`ops/sources`](ops/sources) for the isolated Pi service configuration. Private trackers require a separate review of downloader seeding behavior before enabling them.
+
 ### Optional Nova search
 
-Torplex can run the same Python search-plugin contract used by qBittorrent's Nova engine. See qBittorrent's [search-plugin repository](https://github.com/qbittorrent/search-plugins) and [plugin installation warning](https://github.com/qbittorrent/search-plugins/wiki/Install-search-plugins) before enabling it. Search is disabled unless all of the following are configured:
+Torplex can run the same Python search-plugin contract used by qBittorrent's Nova engine. See qBittorrent's [search-plugin repository](https://github.com/qbittorrent/search-plugins) and [plugin installation warning](https://github.com/qbittorrent/search-plugins/wiki/Install-search-plugins) before enabling it. When Prowlarr is not configured, Nova search needs the script path and an installed plugin allowlist:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -206,28 +228,34 @@ Torplex can run the same Python search-plugin contract used by qBittorrent's Nov
 | `TORPLEX_SEARCH_METADATA_CANDIDATE_LIMIT` | `16` | Initial provider-diverse manifest candidates per target, clamped to 4-40. |
 | `TORPLEX_SEARCH_METADATA_MAX_CANDIDATES` | `200` | Maximum candidates considered while adaptively extending a target search, clamped to the initial limit through 400. |
 | `TORPLEX_SEARCH_VERIFIED_CANDIDATE_TARGET` | `2` | Number of scope-compatible manifests to collect per target before model selection, clamped to 1-8. Two normally provides a primary plus fallback without delaying the whole proposal. |
-| `TORPLEX_SEARCH_METADATA_BUDGET_SECONDS` | `60` | Per-target adaptive manifest-discovery budget before Torplex reports no usable source, clamped to 30-600 seconds. |
+| `TORPLEX_SEARCH_METADATA_BUDGET_SECONDS` | `60` | Active manifest-discovery time per target, excluding time waiting for other targets, clamped to 30-600 seconds. Concurrent inspections of the same target share this budget. |
 | `TORPLEX_METADATA_TIMEOUT_SECONDS` | `60` | Inactivity timeout for manual magnet inspection, clamped to 15-300 seconds. |
 
 On a typical qBittorrent desktop install, Nova lives under a qBittorrent application-data directory such as `~/.local/share/qBittorrent/nova3/`. A server deployment should copy an audited Nova directory to a service-readable location and point `TORPLEX_NOVA_SCRIPT` at its `nova2.py`. Configure only plugin names that exist in that directory's `engines/` folder.
 
 Nova plugins are executable third-party Python, not passive provider definitions. Torplex deliberately does not download, install, or update them. Review their source and provenance before placing them on the server. The Nova child receives a minimal environment without Torplex's OpenAI key, login password, cookie secret, or Plex token, but it still runs with the web service user's filesystem and network permissions.
 
-The **Find with AI** flow works in two review stages:
+### Plex and Torplex management
 
-1. Torplex reads canonical movie/show records and exact regular-season coverage from Plex plus pending and active Torplex queue entries. The model resolves the prompt into exact works and an explicit regular-season manifest for each series. Complete titles are excluded; partially present series remain in scope with only their missing seasons. Ranked requests backfill excluded titles so the requested count still refers to new content. Torplex enforces title/year/type and season exclusions again after the model response.
-2. Nova searches broad canonical title, year, and season terms through the configured provider allowlist. Quality tags are deliberately not included in provider queries because many healthy releases omit codec or resolution from searchable titles; Torplex applies the selected quality profile locally after retrieval. It first searches each series as a complete pack, verifies every filename in retrieved manifests, and expands a series into independent season targets when no verified pack covers the requested scope. Movies remain single targets.
-3. Torplex interleaves providers and retrieves torrent manifests before model selection. Provider-reported seed and leech counts are treated as untrusted hints. A provider is circuit-broken for a target after repeated manifest failures, while healthy alternatives can continue within the configured per-target budget. Manifest and target-scope outcomes are persisted as provider reliability history and influence later ranking. Verified but incomplete manifests do not satisfy the candidate quota, so the adaptive search keeps widening.
-4. The model sees only candidates whose file manifests were actually retrieved, whose deterministic season coverage matches the target, and whose release satisfies the selected quality profile. **Direct play** is the default profile: it requires positively identified H.264/AVC 8-bit SDR video from 480p through 1080p and rejects HEVC/H.265, HDR, 10-bit, over-1080p, and unknown-codec releases. This is the safest broadly compatible target for low-power Plex servers, although final Direct Play support still depends on the client, audio track, subtitles, and container. Balanced, compact, maximum-quality, and fully custom profiles remain available. The model may select one opaque candidate ID and up to three independently suitable verified fallbacks for each movie, complete series, or season, but it cannot invent a source URL. Accepted magnets reuse the cached metadata during intake.
-5. When Plex credentials are configured, Find with AI reads actual Plex movie and episode media metadata. A movie or TV season that exists only in an incompatible codec is treated as needing a replacement; compatible seasons remain excluded from the search.
-6. Each accepted result runs Smart Setup with a client-side concurrency limit of two. Season-scoped results receive explicit Plex season-folder instructions. If a previously unverified fallback is later needed, Torplex advances through the remaining reviewed sources. Every file selection, Plex path, organizer route, and post-download check remains manually editable.
-7. A transactional bulk request validates the complete batch before writing torrent descriptors or the queue manifest.
+COMPUTER manages existing Plex libraries and media as well as acquiring new titles. Its broker exposes a relative Plex API interface and scoped media-file operations for metadata, season/episode ordering, artwork, subtitles, custom chronological shows, library maintenance, and explicitly requested deletion. Existing hand-built watchthroughs are supported without converting them into acquisition manifests. Stable Plex IDs preserve watched state; hardlinked aliases preserve normal-library originals. Direct host access and credentials remain outside the Codex worker.
 
-Search requires its own rights acknowledgement and never queues or downloads media. Final execution uses the separate batch rights acknowledgement and the same server-side path, payload, malware, and duplicate validation used by manual intake.
+`torplex tools` lists current schemas. `plex_request` operates only on the configured Plex server. `media_roots`, `media_list`, `media_stat`, `media_read_text`, `media_write_text`, and `media_change` operate inside configured movie, TV, and watchthrough roots; download staging is read-only through these tools. Mutations record private audit receipts and reject unsafe replay, root deletion, symlink escapes, accidental overwrite, active playback, and live import conflicts. Metadata changes must be read back before reporting success.
 
-Search progress and proposals are persisted in `BATCH_DIR/search-sessions.json`. Each browser tab keeps only its own opaque search ID in session storage, so reloading reconnects to that tab's search without exposing the newest proposal from another user or tab. Multiple authenticated clients can run independent searches concurrently. **Clear search** cancels that tab's active job when necessary, detaches it from the persisted session, and resets the workspace; accepting a proposal also detaches it. Explicit **Cancel search** stops the job while leaving its progress visible until it is cleared. Missing movie, complete-series, and season targets can be retried independently without discarding successful proposal rows.
+For full title removal, `forget_work` withdraws its catalog identity across requests, `remove_download` removes associated queue/partial data, and `purge_work_probes` removes exclusively owned trial bytes. Plex/media deletion is separate and requires the user's requested scope. Removing an unfinished request from Downloads preserves imported Plex media. A managed custom-show definition can be released with `detach_presentation` before manual changes so background maintenance cannot reapply its old layout. Library tasks finish with `finish_management`, which verifies current-turn operation results without falsely completing unrelated acquisition gaps.
 
-The search workspace reports titles and seasons skipped from Plex or Torplex in the proposal and displays each selected provider's measured manifest success history. Plex-aware exclusions require `PLEX_TOKEN` in the web service environment; without it, Torplex warns in the progress feed and can check only its own queue.
+### Conversational requests
+
+The downloads page contains one persistent conversation above the expandable LCARS show, season, and episode table. Approve automatic downloads once, then send requests or follow-up messages in the same composer. Messages can add titles, extend existing manifests, change requirements, inspect progress, or request source replacements. The composer remains available during work. `/add` redirects here.
+
+The agent researches the requested scope, saves normal Plex manifests, inspects existing coverage, searches sources, and reads their actual file lists. It may batch searches and inspections, measure promising sources with bounded trials, and map unusual filenames using researched episode metadata. Each validated source enters the queue immediately. Unknown quality requires investigation; known incompatibility is rejected. The default playback profile remains 480–1080p H.264 SDR.
+
+Every requested released entry must be verified in Plex, queued, or explicitly marked unresolved before research can finish. Future releases are excluded until a user asks to extend the manifest. Custom presentations are additional views of the normally organized media. Plex entries appear after files arrive and the library is scanned; empty folders are not visible Plex entries.
+
+Follow-up messages steer work at tool boundaries. **Stop AI** ends research while queued downloads and approved deterministic maintenance continue. **Resume AI**, or a new message, authorizes further model work. The browser can close without stopping the server. Interrupted paid responses pause instead of silently retrying. The per-turn call budget and repeated-no-progress guard also pause with saved progress and an explanation.
+
+The COMPUTER composer's **Fast mode** switch defaults off and saves its choice in `conversation.json`. With the Codex backend, each new native turn explicitly selects Fast (`serviceTier: "priority"`) or Standard (`"default"`), retaining the configured model and high reasoning. Fast mode uses more subscription allowance. Saving the switch does not send a message, start research, interrupt a running turn, or change download concurrency. It applies to the next native AI turn, including a continuation; a message steered into the current turn retains that turn's speed. Codex's experimental live-turn settings are not enabled by this integration.
+
+Background code reconciles downloads and Plex verification and can try previously tested fallback sources. It does not start new paid AI sessions or automatically expand acquisition scope. Set `TORPLEX_INGEST_WORKER=false` to disable background work in isolated tests. Pre-tool-loop requests retain their legacy scheduler behavior; new conversations use the durable tool-loop workflow below.
 
 ### Post-download checks
 
@@ -414,3 +442,30 @@ Set `TORPLEX_E2E_REQUIRE_PEERS=1` when active downloads should also be required 
 - **Downloads do not start after upload:** make sure `run-batch.ts` is running and watching the same `BATCH_DIR` as the web app.
 - **Torrent networking is disabled:** connect the VPN interface named by `TORPLEX_VPN_INTERFACE`; Torplex intentionally fails closed while it is missing.
 - **Pasted page URL returns a Cloudflare challenge:** open the page in a browser and paste its magnet link, or download and upload the `.torrent` file. Torplex does not bypass browser challenges.
+
+
+### Tool-driven acquisition sessions
+
+New requests use a Responses API tool loop with hosted web research and strict function schemas. Tool results (including failures) return to the model. Catalogs, mixed media, source searches, real torrent file inspection, explicit file-to-episode mappings, immediate queueing, additional Plex presentations, and follow-up manifest updates are separate tools. Server validation still controls actual media selection and normal-library destinations.
+
+The AI must seal its researched scope and account for every released entry before the finish tool succeeds: already in Plex, queued, or explicitly unresolved. Unreleased entries are excluded. Finishing research is distinct from completed downloads or verified Plex coverage. There is no fixed two-review limit. Repeated steps without progress pause with an explanation rather than claiming success.
+
+Requests persist in `ingest-requests.json`; complete tool transcripts, call IDs/results, candidates, inspections and research catalogs persist in `agent-sessions/<request-id>.json` with restricted permissions. Recent complete tool exchanges and durable manifest summaries bound model context without discarding the audit history. Idempotent queue IDs and reconciliation recover committed enqueues. After a process restart, saved tool work can be recovered, but another paid model call requires a new user message or **Resume AI**. Background reconciliation, Plex scans and additional-view creation make no AI calls. A new prompt can adopt and extend an existing manifest; the prior request is hidden only after the updated scope is sealed.
+
+Custom shows are additional views under `WATCHTHROUGHS_DIR` (default `/media/plex/Watchthroughs`). Ordinary movie/show files remain in their normal libraries. The presentation worker hard-links readable verified media and captions, records stable slot mappings, requests a Plex scan, applies locked custom show/season/episode metadata, and reads that metadata back before reporting success. It never reassigns existing slots or overwrites different files. The watchthrough directory must be on the same filesystem as its sources. Existing hand-built watchthrough folders are preserved; a colliding presentation reports a block instead of taking them over. `PLEX_WATCHTHROUGH_SECTION_ID` may identify the corresponding show library; otherwise its configured location is discovered (or a separate Watchthroughs library is created on first use).
+
+Existing pre-tool-loop requests retain their legacy behavior. New requests do not automatically grow their acquisition scope or start new AI sessions when more episodes air; submit a follow-up prompt or explicitly continue research.
+
+### Conversation recovery and cost control
+
+`conversation.json` stores the single transcript and durable user inbox. Agent journals retain structured tool calls, results, opaque reasoning, and consumed message IDs. The worker checkpoints consumption before acknowledging a message. New steering is read before dispatch; superseded calls receive explicit tool results without running. Context folding preserves user messages and the durable catalog. An interrupted paid response pauses for explicit continuation. Timers never start new AI research without an unread user message.
+
+Source trials are limited to 10–90 seconds and 8–256 MiB (a soft transfer stop threshold), with graceful aria2 shutdown and retained piece state. Partial `ffprobe` results are evidence only for the sampled file; insufficient data is inconclusive. The normal post-download verification/import pipeline remains required. Transfer commands and replacement holds are applied by the runner; the web process does not rewrite live transfer state.
+
+During user-triggered research, `register_fallbacks` can save up to eight ranked alternatives for a transfer. Each must already have an inspected manifest, a successful bounded trial that downloaded new bytes, compatible selected-file evidence, and mappings covering every original catalog entry. Unknown quality remains explicitly inconclusive; measured incompatibility rejects the source. The saved candidates, probe evidence, progress samples, and handoff attempts live in `approved-fallbacks/<request-id>.json`.
+
+Background maintenance uses these saved alternatives without model calls, searches, or new trials. It can replace a failed source immediately, a transfer with no byte progress for ten continuous minutes, or one sustained below 16 KiB/s for ten minutes when an alternative measured at least five times faster and at least 128 KiB/s. Stale telemetry, inactive queue slots, user-paused/cancelled downloads, imports, and completed media do not trigger replacement. New user messages and active AI work take priority. Stopping AI leaves approved download maintenance available; pausing an individual download suspends its fallback monitoring.
+
+Each alternative receives at most one durable attempt, recorded before dispatch. Recovery reconciles runner-owned handoff state rather than retrying an uncertain action. Replacement preserves the old partial data and can reuse the alternative's trial pieces; it never combines pieces from different torrents. If no unused tested alternative qualifies, the request reports that gap and waits for a user message instead of starting paid research.
+
+Build with the project's Bun 1.4 toolchain. `bun ops/package-release.ts /path/to/release` packages the built UI/server plus a bundled runner so a deployment does not depend on the host's older framework/package-import support. Back up the application and runtime manifests before switching releases; never overwrite the runtime download directory with application artifacts.

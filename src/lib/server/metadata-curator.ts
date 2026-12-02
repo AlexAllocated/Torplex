@@ -1,4 +1,4 @@
-const defaultModel = "gpt-5.6-terra";
+const defaultModel = "gpt-6.1-sol";
 
 export type MetadataCuratorRecord = {
   recordId: string;

@@ -1,0 +1,97 @@
+import { createHash } from 'node:crypto';
+import { strict as assert } from 'node:assert';
+import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+const root = await mkdtemp(join(tmpdir(), 'torplex-management-'));
+process.env.BATCH_DIR = join(root, 'batch'); process.env.MEDIA_ROOT = join(root, 'media');
+process.env.MOVIES_DIR = join(root, 'media', 'Movies'); process.env.TV_DIR = join(root, 'media', 'TV Shows'); process.env.TORPLEX_INGEST_WORKER = 'false';
+const batch = process.env.BATCH_DIR;
+const now = new Date().toISOString();
+const write = async (path:string,value:any) => writeFile(path,JSON.stringify(value));
+const read = async (path:string) => JSON.parse(await readFile(path,'utf8'));
+const exists = async (path:string) => Boolean(await stat(path).catch(()=>null));
+try {
+  for(const dir of ['staging/manage-hbc-active','staging/manage-hbc-complete','staging/manage-hbc-cancelled','staging/manage-hbc-orphan','staging/manage-unknown','staging/manage-other','staging/manage-held','staging/manage-import','logs','torrents','agent-sessions','approved-fallbacks','source-probes/'+ 'a'.repeat(64)+'/payload','source-probes/'+ 'b'.repeat(64)+'/payload']) await mkdir(join(batch,dir),{recursive:true});
+  await mkdir(process.env.TV_DIR!,{recursive:true}); const imported=join(process.env.TV_DIR!,'imported.mkv');await writeFile(imported,'KEEP IMPORTED MEDIA');
+  const hbc:any={id:'hbc',title:'Halloween Baking Championship',year:2015,type:'show',catalogComplete:true,requiredSeasons:[1],units:[{key:'S01E01',season:1,episode:1,status:'missing'}]};
+  const other:any={...hbc,id:'other',title:'Other Show'};
+  const sameNameOtherYear:any={...hbc,id:'hbc-new',year:2025};
+  const presentation:any={id:'custom-show',title:'Custom Chronology',summary:'',seasons:[{number:1,title:'Era'}],entries:[{workId:'hbc',unitKey:'S01E01',season:1,episode:1,title:'First',evidence:[]},{workId:'other',unitKey:'S01E01',season:1,episode:2,title:'Second',evidence:[]}],status:'complete'};
+  const request:any={id:'ingest-one',prompt:'mixed',status:'working',approvedAt:now,createdAt:now,updatedAt:now,nextAttemptAt:now,works:[hbc,other,sameNameOtherYear],sources:[{queueId:'manage-hbc-active',workId:'hbc',unitKeys:['S01E01']},{queueId:'manage-hbc-orphan',workId:'hbc',unitKeys:['S01E01']},{queueId:'manage-other',workId:'other',unitKeys:['S01E01']}],rejectedSources:[],progress:[],message:'',qualityProfile:{},agent:{status:'running',manifestSealed:true},presentations:[presentation],outline:{works:[hbc,other]},searchTasks:[{workId:'hbc'},{workId:'other'}],aiResearch:{candidates:[{id:'h',workId:'hbc'},{id:'o',workId:'other'}],judgments:{h:{workId:'hbc'},o:{workId:'other'}}}};
+  const predecessor=structuredClone(request);predecessor.id='ingest-old';predecessor.supersededBy=request.id;predecessor.works=[{...hbc,id:'old-hbc'},other];predecessor.sources=[];predecessor.presentations=[];
+  await write(join(batch,'ingest-requests.json'),{version:1,requests:[request,predecessor]});
+  const item=(id:string,work:any)=>({id,title:work.title,payloadName:id,ingest:{requestId:request.id,workId:work.id,catalogKey:`show:${work.title.toLowerCase()}:${work.year}`,unitKeys:['S01E01']},destination:{type:'show',path:join(process.env.TV_DIR!,work.title)},torrentFile:id+'.torrent'});
+  const items=[item('manage-hbc-active',hbc),item('manage-hbc-complete',hbc),item('manage-hbc-cancelled',hbc),item('manage-other',other),item('manage-held',other),item('manage-import',other)];
+  await write(join(batch,'manifest.json'),{items});
+  await write(join(batch,'state.json'),{items:{'manage-hbc-active':{status:'active'},'manage-hbc-complete':{status:'completed'},'manage-hbc-cancelled':{status:'failed',cancelledAt:now},'manage-other':{status:'pending'},'manage-held':{status:'pending'},'manage-import':{status:'organizing',importStartedAt:now}}});
+  for(const id of ['manage-hbc-active','manage-hbc-complete','manage-hbc-cancelled','manage-hbc-orphan','manage-unknown','manage-other','manage-held','manage-import']) {
+    await writeFile(join(batch,'staging',id,'partial.mkv'),'PARTIAL');await writeFile(join(batch,'logs',id+'.log'),'log');await writeFile(join(batch,'torrents',id+'.torrent'),'descriptor');
+  }
+  const f1='a'.repeat(64),f2='b'.repeat(64);
+  await write(join(batch,'agent-sessions','ingest-one.json'),{candidates:{c1:{workId:'hbc'},c2:{workId:'hbc'},c3:{workId:'other'}},probes:{c1:{fingerprint:f1},c2:{fingerprint:f2},c3:{fingerprint:f2}}});
+  for(const fp of [f1,f2]){await writeFile(join(batch,'source-probes',fp,'payload','partial.mkv'),'trial');await write(join(batch,'source-probes',fp,'result.json'),{fingerprint:fp});}
+  await write(join(batch,'approved-fallbacks','ingest-one.json'),{version:1,plans:[{catalogKey:'show:halloween baking championship:2015',workId:'hbc',status:'monitoring'},{catalogKey:'show:other show:2015',workId:'other',status:'monitoring'}]});
+  const {forgetWork,removeManagedDownload,purgeWorkProbes,detachPresentation,executeTorplexManagement}=await import('../../src/lib/server/torplex-management');
+  const {listIngestRequests}=await import('../../src/lib/server/ingest-store');
+  const {reconcileDownloadControls,transferIsHeld}=await import('../../src/lib/server/acquisition-transfer-control');
+  const ctx:any={request:structuredClone(request),signal:new AbortController().signal,toolCallId:'forget-hbc'};
+  const forgotten=await forgetWork({requestId:request.id,workId:'hbc',reason:'User asked to remove this show'},ctx);
+  assert.deepEqual(new Set(forgotten.queueIds),new Set(['manage-hbc-active','manage-hbc-complete','manage-hbc-cancelled','manage-hbc-orphan']));
+  assert.equal(ctx.request.works.length,2);assert.equal(ctx.request.sources.length,1);assert.equal(ctx.request.presentations[0].entries.length,1);
+  assert.equal(ctx.request.aiResearch.candidates.length,1);assert.equal(ctx.request.outline.works.length,1);assert.equal(ctx.request.searchTasks.length,1);
+  const saved=await listIngestRequests();assert(saved.every(r=>!r.works.some(w=>w.title===hbc.title&&w.year===2015)));assert(saved[0].works.some(w=>w.year===2025));
+  assert.equal((await read(join(batch,'approved-fallbacks','ingest-one.json'))).plans[0].status,'disabled');assert.equal((await read(join(batch,'approved-fallbacks','ingest-one.json'))).plans[1].status,'monitoring');
+  assert(await exists(imported));assert(await exists(join(batch,'staging','manage-hbc-active','partial.mkv')));
+  const receiptNames=(await readdir(join(batch,'management-operations'))).filter(name=>/^[a-f0-9]{64}\.json$/.test(name));assert.equal(receiptNames.length,1);
+  const receiptPath=join(batch,'management-operations',receiptNames[0]);assert.equal((await stat(receiptPath)).mode&0o777,0o600);
+  const receipt=await read(receiptPath);assert.equal(receipt.plan.identity.title,hbc.title);assert.equal(receipt.result.forgotten,true);
+  // Crash after scope withdrawal but before the final receipt is recovered from its saved plan.
+  delete receipt.result;delete receipt.finishedAt;await write(receiptPath,receipt);
+  assert.equal((await forgetWork({requestId:request.id,workId:'hbc',reason:'User asked to remove this show'},ctx)).forgotten,true);
+  await assert.rejects(()=>forgetWork({requestId:request.id,workId:'other',reason:'different action'},ctx),/identity/);
+
+  const running=new Set(['manage-hbc-active']);let signalled=false;
+  const runtime:any={root:batch,items,states:{},running,signalDownload:(id:string)=>{signalled=true;running.delete(id);return true;},updateState:async(id:string,values:any)=>{const state=await read(join(batch,'state.json'));state.items[id]={...state.items[id],...values};await write(join(batch,'state.json'),state);}};
+  const removal=removeManagedDownload({queueId:'manage-hbc-active',reason:'User requested full removal'},{...ctx,toolCallId:'remove-active'});
+  for(let i=0;i<100&&!await exists(join(batch,'control','hold','manage-hbc-active'));i++)await new Promise(r=>setTimeout(r,5));
+  assert(await exists(join(batch,'staging','manage-hbc-active','partial.mkv')));
+  await reconcileDownloadControls(runtime);assert(signalled);assert(await exists(join(batch,'staging','manage-hbc-active','partial.mkv')));
+  await reconcileDownloadControls(runtime);assert.equal((await removal).removed,true);assert(!await exists(join(batch,'staging','manage-hbc-active')));assert(!await exists(join(batch,'torrents','manage-hbc-active.torrent')));
+  // Simulate the runner holding an old manifest while it reloads the post-removal state.
+  const afterRemoval=await read(join(batch,'state.json'));
+  assert.equal(transferIsHeld(batch,'manage-hbc-active'),true);
+  assert.equal(afterRemoval.items['manage-hbc-active'].status,'failed');
+  assert(afterRemoval.items['manage-hbc-active'].removedAt);
+  const staleScheduled=items.filter(item=>!transferIsHeld(batch,item.id)&&!['failed','completed'].includes(afterRemoval.items[item.id]?.status));
+  assert(!staleScheduled.some(item=>item.id==='manage-hbc-active'));
+  await reconcileDownloadControls(runtime);assert.equal(transferIsHeld(batch,'manage-hbc-active'),true,'old cancel ACK must not erase removal tombstone');
+  assert.equal((await removeManagedDownload({queueId:'manage-hbc-active',reason:'User requested full removal'},{...ctx,toolCallId:'remove-active'})).removed,true);
+  assert.equal((await removeManagedDownload({queueId:'manage-hbc-complete',reason:'User requested full removal'},{...ctx,toolCallId:'remove-complete'})).removed,true);
+  assert.equal((await removeManagedDownload({queueId:'manage-hbc-cancelled',reason:'User requested full removal'},{...ctx,toolCallId:'remove-cancelled'})).removed,true);
+  const orphan=await removeManagedDownload({queueId:'manage-hbc-orphan',reason:'User requested full removal'},{...ctx,toolCallId:'remove-orphan'});assert.equal(orphan.remainingData,false);assert(!await exists(join(batch,'staging','manage-hbc-orphan')));
+  const unknown=await removeManagedDownload({queueId:'manage-unknown',reason:'Inspect an untracked item'},{...ctx,toolCallId:'remove-unknown'});assert.equal(unknown.remainingData,true);assert(await exists(join(batch,'staging','manage-unknown')));
+  await mkdir(join(batch,'control','hold'),{recursive:true});await write(join(batch,'control','hold','manage-held'),{operation:'other-handoff'});
+  await assert.rejects(()=>removeManagedDownload({queueId:'manage-held',reason:'User requested removal'},{...ctx,toolCallId:'remove-held'}),/handoff|command/);
+  await assert.rejects(()=>removeManagedDownload({queueId:'manage-import',reason:'User requested removal'},{...ctx,toolCallId:'remove-import'}),/import/);
+  assert(await exists(join(batch,'staging','manage-held','partial.mkv')));assert(await exists(join(batch,'staging','manage-import','partial.mkv')));
+  const probes=await purgeWorkProbes({requestId:request.id,workId:'hbc',reason:'Remove all abandoned trial data'},{...ctx,toolCallId:'purge-probes'});assert.deepEqual(probes.purged,[f1]);assert.equal(probes.skipped[0].fingerprint,f2);assert(!await exists(join(batch,'source-probes',f1,'payload')));assert(await exists(join(batch,'source-probes',f2,'payload','partial.mkv')));
+  const detached=await detachPresentation({requestId:request.id,presentationId:'custom-show',reason:'Edit the existing custom chronology directly'},{...ctx,toolCallId:'detach'});assert(detached.detached);assert.equal(ctx.request.presentations.length,0);assert.equal((await listIngestRequests())[0].presentations?.length,0);
+  assert.equal(await readFile(imported,'utf8'),'KEEP IMPORTED MEDIA');assert(await exists(join(batch,'staging','manage-other','partial.mkv')));
+  assert.equal((await executeTorplexManagement('get_torplex_status',{},ctx)).handled,true);
+  await assert.rejects(()=>removeManagedDownload({queueId:'../../outside',reason:'bad path'},{...ctx,toolCallId:'bad'}),/identifier/);
+  const {enqueueIngestSource,clearCompletedItems}=await import('../../src/lib/server/batch');
+  const bencode=(value:any):Buffer=>typeof value==='number'?Buffer.from(`i${value}e`):typeof value==='string'||value instanceof Uint8Array?Buffer.concat([Buffer.from(String(Buffer.byteLength(value))+':'),Buffer.from(value)]):Buffer.concat([Buffer.from('d'),...Object.keys(value).sort().flatMap(key=>[bencode(key),bencode(value[key])]),Buffer.from('e')]);
+  const info={name:'Reacquire.S01E01.mkv',length:8,'piece length':16384,pieces:Buffer.alloc(20,1)};
+  const hash=createHash('sha1').update(bencode(info)).digest('hex');
+  await mkdir(join(batch,'torrent-metadata',hash),{recursive:true});await writeFile(join(batch,'torrent-metadata',hash,'metadata.torrent'),bencode({info}));
+  const enqueue:any={id:'manage-hbc-complete',requestId:request.id,workId:'hbc',catalogKey:'show:halloween baking championship:2015',title:hbc.title,mediaType:'show',sourceUrl:`magnet:?xt=urn:btih:${hash}`,destinationPath:join(process.env.TV_DIR!,hbc.title),unitKeys:['S01E01'],approvedAt:now,selectedFiles:[1],routes:[{sourcePath:info.name,relativeDestination:'Season 01/Halloween - S01E01.mkv',length:8}]};
+  await assert.rejects(()=>enqueueIngestSource({...enqueue,selectedFiles:[99]}),/selection/);
+  assert(transferIsHeld(batch,enqueue.id),'invalid requeue must not release an intentional removal');
+  await enqueueIngestSource(enqueue);assert(!transferIsHeld(batch,enqueue.id));assert.equal((await read(join(batch,'state.json'))).items[enqueue.id].status,'pending');
+  const beforeClear=await read(join(batch,'manifest.json'));beforeClear.items.push(item('manage-clear',other));await write(join(batch,'manifest.json'),beforeClear);
+  const clearState=await read(join(batch,'state.json'));clearState.items['manage-clear']={status:'completed'};await write(join(batch,'state.json'),clearState);
+  await clearCompletedItems();assert(transferIsHeld(batch,'manage-clear'));assert.equal((await read(join(batch,'state.json'))).items['manage-clear'].status,'completed');
+  assert(!(await read(join(batch,'manifest.json'))).items.some((item:any)=>item.id==='manage-clear'));
+  console.log('PASS: scoped work withdrawal, acknowledged removal, orphan ownership, shared-probe protection and presentation detachment');
+} finally {await rm(root,{recursive:true,force:true});}

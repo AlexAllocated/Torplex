@@ -1,5 +1,5 @@
 {
-  "extends": "./node_modules/$app/tsconfig.json",
+  "extends": "$app/tsconfig",
   "compilerOptions": {
     "allowJs": true,
     "checkJs": false,
@@ -10,6 +10,7 @@
     "skipLibCheck": true,
     "sourceMap": true,
     "strict": true,
-    "types": ["bun"]
+    "types": ["bun", "$app/types"],
+    "paths": { "#lib": ["./src/lib"], "#lib/*": ["./src/lib/*"] }
   }
 }

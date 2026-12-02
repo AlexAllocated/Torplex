@@ -1,0 +1,24 @@
+# Root-owned policy, separate from the agent's writable workspace and auth cache.
+allowed_login_methods = ["chatgpt"]
+allowed_approval_policies = ["never"]
+default_permissions = "torplex"
+allow_login_shell = false
+allow_managed_hooks_only = true
+allow_browser_and_computer_use = false
+allow_appshots = false
+allow_remote_control = false
+check_for_update_on_startup = false
+
+[allowed_permission_profiles]
+torplex = true
+
+[permissions.filesystem]
+# Codex reopens only its generated helper-alias directory under /codex/tmp.
+# Enforce credential denial independently, including when an internal helper adds
+# a readable root. Everything else in /codex remains read-only to native tools.
+deny_read = ["/codex/auth.json", "/codex/.credentials.json"]
+
+# The application intentionally supplies no connected account plugins or MCPs.
+[mcp_servers]
+
+[plugins]

@@ -1,14 +1,15 @@
 import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { seasonNumbersFromManifest } from "#lib/server/torrent-coverage";
+import { seasonNumbersFromManifest } from "./torrent-coverage";
 import {
   assessPlexMediaQuality,
   assessSearchQuality,
   normalizeQualityProfile,
   type PlexMediaDescriptor,
   type SearchQualityProfile,
-} from "#lib/search-quality";
+} from "../search-quality";
 
 const defaultPlexUrl = "http://127.0.0.1:32400";
 const pageSize = 200;
@@ -27,9 +28,11 @@ export type LibraryInventoryItem = {
   source: "plex" | "queue";
   status: string;
   seasons: number[];
+  path?: string;
   compatible?: boolean;
   compatibleSeasons?: number[];
   incompatibleReasons?: string[];
+  episodes?: Array<{ season: number; episode: number; compatible: boolean; path: string }>;
 };
 
 type PlexMedia = PlexMediaDescriptor & {
@@ -138,12 +141,21 @@ function mediaDescriptors(entry: PlexMetadata) {
   }));
 }
 
+function compatibleLocalPath(entry: PlexMetadata, profile: SearchQualityProfile) {
+  for (const media of entry.Media || []) {
+    if (!assessPlexMediaQuality(profile, mediaDescriptors({ Media: [media] })[0]).allowed) continue;
+    const file = media.Part?.find((part) => part.file && existsSync(part.file))?.file;
+    if (file) return file;
+  }
+  return "";
+}
+
 function plexMediaCompatibility(entry: PlexMetadata, profile: SearchQualityProfile) {
   const assessments = mediaDescriptors(entry).map((media) => assessPlexMediaQuality(profile, media));
   const compatible = assessments.some((assessment) => assessment.allowed);
   const reasons = compatible
     ? []
-    : [...new Set(assessments.flatMap((assessment) => assessment.violations))];
+    : [...new Set(assessments.flatMap((assessment) => [...assessment.violations, ...assessment.inspectionReasons]))];
   return {
     compatible,
     reasons: reasons.length ? reasons : ["Plex did not report a verifiable video stream"],
@@ -190,7 +202,14 @@ async function plexShowMediaInventory(
     if (assessments.length && assessments.every((assessment) => assessment.compatible)) compatibleSeasons.push(season);
     else for (const reason of assessments.flatMap((assessment) => assessment.reasons)) incompatibleReasons.add(reason);
   }
-  return { seasons, compatibleSeasons, incompatibleReasons: [...incompatibleReasons] };
+  return {
+    seasons, compatibleSeasons, incompatibleReasons: [...incompatibleReasons],
+    episodes: episodes.filter((episode) => Number.isInteger(episode.parentIndex) && Number.isInteger(episode.index))
+      .map((episode) => {
+        const path = compatibleLocalPath(episode, profile);
+        return { season: episode.parentIndex!, episode: episode.index!, compatible: Boolean(path), path };
+      }),
+  };
 }
 
 async function plexSectionInventory(
@@ -232,10 +251,12 @@ async function plexSectionInventory(
           seasons: [],
           ...(type === "movie" ? (() => {
             const assessment = plexMediaCompatibility(entry, profile);
+            const file = compatibleLocalPath(entry, profile);
             return {
-              compatible: assessment.compatible,
-              incompatibleReasons: assessment.reasons,
-              status: assessment.compatible ? "in library" : "in library; direct-play replacement needed",
+              path: file,
+              compatible: Boolean(file),
+              incompatibleReasons: file ? [] : [...assessment.reasons, "No readable compatible media file was found"],
+              status: file ? "in library" : "in library; direct-play replacement needed",
             };
           })() : {}),
         },
@@ -256,8 +277,8 @@ async function plexSectionInventory(
           ? "in library"
           : "in library; direct-play replacement needed",
       };
-    } catch {
-      return item;
+    } catch (error) {
+      throw new Error(`Could not verify Plex episodes for ${item.title}: ${error instanceof Error ? error.message : String(error)}`);
     }
   });
 }
@@ -320,20 +341,88 @@ async function queueInventory(batchDir: string, profile: SearchQualityProfile) {
   });
 }
 
-export async function loadLibraryInventory(signal?: AbortSignal, qualityInput?: unknown) {
-  const qualityProfile = normalizeQualityProfile(qualityInput);
-  const plexUrl = (process.env.PLEX_URL || defaultPlexUrl).replace(/\/$/, "");
-  const token = (process.env.PLEX_TOKEN || "").trim();
-  const batchDir = process.env.BATCH_DIR || "/media/plex/.downloads/torrent-batch";
+type PlexInventorySnapshot = { items: LibraryInventoryItem[]; warnings: string[]; fetchedAt: string };
+const inventoryCache = new Map<string, { value: PlexInventorySnapshot; expiresAt: number }>();
+const inventoryFlights = new Map<string, { promise: Promise<PlexInventorySnapshot>; valid: boolean }>();
+const inventoryCacheTtlMs = 15_000;
+const maximumCachedInventories = 4;
+const maximumInventoryFlights = 8;
+
+/** Call after a library refresh or media organization, before checking completion. */
+export function invalidateLibraryInventoryCache() {
+  inventoryCache.clear();
+  for (const flight of inventoryFlights.values()) flight.valid = false;
+  inventoryFlights.clear();
+}
+
+function waitForInventory<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const aborted = () => reject(signal.reason);
+    signal.addEventListener("abort", aborted, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", aborted));
+  });
+}
+
+async function cachedPlexInventory(key: string, load: () => Promise<PlexInventorySnapshot>, signal?: AbortSignal, refresh = false): Promise<PlexInventorySnapshot & { cached: boolean }> {
+  signal?.throwIfAborted();
+  if (refresh) {
+    inventoryCache.delete(key);
+    const previous = inventoryFlights.get(key);
+    if (previous) previous.valid = false;
+    inventoryFlights.delete(key);
+  }
+  const cached = inventoryCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return { ...structuredClone(cached.value), cached: true };
+  inventoryCache.delete(key);
+  let flight = inventoryFlights.get(key);
+  if (!flight) {
+    if (inventoryFlights.size >= maximumInventoryFlights) throw new Error("Library inventory is busy; retry after the active checks finish");
+    flight = { promise: Promise.resolve(null as unknown as PlexInventorySnapshot), valid: true };
+    const current = flight;
+    current.promise = load().then(value => {
+      if (current.valid && !value.warnings.length) {
+        while (inventoryCache.size >= maximumCachedInventories) inventoryCache.delete(inventoryCache.keys().next().value!);
+        inventoryCache.set(key, { value: structuredClone(value), expiresAt: Date.now() + inventoryCacheTtlMs });
+      }
+      return value;
+    }).finally(() => {
+      if (inventoryFlights.get(key) === current) inventoryFlights.delete(key);
+    });
+    inventoryFlights.set(key, current);
+  }
+  const value = await waitForInventory(flight.promise, signal);
+  // An older in-flight scan cannot repopulate the cache or verify completion after refresh.
+  if (!flight.valid) return cachedPlexInventory(key, load, signal);
+  return { ...structuredClone(value), cached: false };
+}
+
+function verifyInventoryPaths(items: LibraryInventoryItem[]) {
+  return items.map(item => {
+    if (item.source !== "plex") return item;
+    if (item.type === "movie") {
+      if (!item.compatible || (item.path && existsSync(item.path))) return item;
+      return { ...item, compatible: false, path: "", incompatibleReasons: ["Previously reported media file is no longer readable"] };
+    }
+    const episodes = item.episodes?.map(episode => ({ ...episode, compatible: episode.compatible && Boolean(episode.path) && existsSync(episode.path) }));
+    const compatibleSeasons = (item.compatibleSeasons || []).filter(season => {
+      const members = episodes?.filter(episode => episode.season === season) || [];
+      return members.length > 0 && members.every(episode => episode.compatible);
+    });
+    return { ...item, episodes, compatibleSeasons, compatible: item.seasons.length > 0 && compatibleSeasons.length === item.seasons.length };
+  });
+}
+
+async function fetchPlexInventory(token: string, plexUrl: string, qualityProfile: SearchQualityProfile) {
   const warnings: string[] = [];
-  const queueItems = await queueInventory(batchDir, qualityProfile);
   let plexItems: LibraryInventoryItem[] = [];
   if (!token) {
     warnings.push("PLEX_TOKEN is not configured, so Find with AI could only check the Torplex queue");
   } else {
     let sections: Array<[string, "movie" | "show"]>;
     try {
-      sections = await plexSections(token, plexUrl, signal);
+      sections = await plexSections(token, plexUrl);
       if (!sections.length) throw new Error("Plex reported no movie or show libraries");
     } catch (error) {
       warnings.push(`${error instanceof Error ? error.message : String(error)}; using configured section IDs`);
@@ -343,13 +432,31 @@ export async function loadLibraryInventory(signal?: AbortSignal, qualityInput?: 
       ];
     }
     const results = await Promise.allSettled(sections.map(([sectionId, type]) =>
-      plexSectionInventory(sectionId, type, token, plexUrl, qualityProfile, signal)
+      plexSectionInventory(sectionId, type, token, plexUrl, qualityProfile)
     ));
     for (const result of results) {
       if (result.status === "fulfilled") plexItems.push(...result.value);
       else warnings.push(result.reason instanceof Error ? result.reason.message : String(result.reason));
     }
   }
+  return { items: plexItems, warnings, fetchedAt: new Date().toISOString() };
+}
+
+export async function loadLibraryInventory(signal?: AbortSignal, qualityInput?: unknown, options: { refresh?: boolean } = {}) {
+  signal?.throwIfAborted();
+  const qualityProfile = normalizeQualityProfile(qualityInput);
+  const plexUrl = (process.env.PLEX_URL || defaultPlexUrl).replace(/\/$/, "");
+  const token = (process.env.PLEX_TOKEN || "").trim();
+  const batchDir = process.env.BATCH_DIR || "/media/plex/.downloads/torrent-batch";
+  const key = JSON.stringify([plexUrl, createHash("sha256").update(token).digest("hex"), qualityProfile,
+    process.env.PLEX_MOVIE_SECTION_ID || "1", process.env.PLEX_SHOW_SECTION_ID || "2"]);
+  // Queue state is inexpensive and changes frequently: never put it in the Plex cache.
+  const [snapshot, queueItems] = await Promise.all([
+    cachedPlexInventory(key, () => fetchPlexInventory(token, plexUrl, qualityProfile), signal, options.refresh),
+    queueInventory(batchDir, qualityProfile),
+  ]);
+  signal?.throwIfAborted();
+  const plexItems = verifyInventoryPaths(snapshot.items);
 
   const deduped = new Map<string, LibraryInventoryItem>();
   for (const item of [...plexItems, ...queueItems]) {
@@ -366,13 +473,16 @@ export async function loadLibraryInventory(signal?: AbortSignal, qualityInput?: 
     ])].sort((left, right) => left - right);
     const preferred = item.source === "plex" && existing.source !== "plex" ? item : existing;
     const compatible = existing.type === "movie"
-      ? existing.compatible !== false || item.compatible !== false
+      ? (preferred.source === "plex"
+        ? [existing, item].some((entry) => entry.source === "plex" && entry.compatible === true)
+        : existing.compatible !== false || item.compatible !== false)
       : seasons.length > 0 && compatibleSeasons.length === seasons.length;
     deduped.set(key, {
       ...preferred,
       seasons,
       compatible,
       compatibleSeasons,
+      episodes: [...(existing.episodes || []), ...(item.episodes || [])],
       incompatibleReasons: compatible ? [] : [...new Set([
         ...(existing.incompatibleReasons || []),
         ...(item.incompatibleReasons || []),
@@ -380,5 +490,5 @@ export async function loadLibraryInventory(signal?: AbortSignal, qualityInput?: 
       status: compatible ? preferred.status.replace(/; direct-play replacement needed$/, "") : "in library; direct-play replacement needed",
     });
   }
-  return { items: [...deduped.values()], warnings };
+  return { items: [...deduped.values()], warnings: snapshot.warnings, cached: snapshot.cached, fetchedAt: snapshot.fetchedAt };
 }

@@ -1,0 +1,30 @@
+model = "gpt-6.1-sol"
+model_reasoning_effort = "high"
+approval_policy = "never"
+default_permissions = "torplex"
+cli_auth_credentials_store = "file"
+web_search = "live"
+check_for_update_on_startup = false
+
+[analytics]
+enabled = false
+
+[shell_environment_policy]
+inherit = "none"
+set = { HOME = "/home/torplex-ai", PATH = "/bin:/tools/bin", TMPDIR = "/tmp", SSL_CERT_FILE = "/etc/ssl/certs/ca-certificates.crt", CURL_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt", TORPLEX_BROKER_SOCKET = "/run/torplex-ai/broker.sock" }
+
+[features]
+shell_tool = true
+
+[permissions.torplex.filesystem]
+":root" = "read"
+"/workspace" = "write"
+"/tmp" = "write"
+"/codex/auth.json" = "deny"
+"/codex/.credentials.json" = "deny"
+
+[permissions.torplex.network]
+enabled = true
+
+[projects."/workspace"]
+trust_level = "trusted"

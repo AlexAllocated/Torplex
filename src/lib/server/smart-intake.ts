@@ -1,4 +1,4 @@
-const defaultModel = "gpt-5.6-terra";
+const defaultModel = "gpt-6.1-sol";
 
 export const SMART_INTAKE_DEFAULT_PROMPT = `You are Torplex Smart Setup, a constrained planning component for a private Plex media server.
 
@@ -162,7 +162,7 @@ export async function createSmartIntakePlan(input: {
       model,
       store: false,
       stream: true,
-      reasoning: { effort: "medium" },
+      reasoning: { effort: process.env.TORPLEX_AI_REASONING_EFFORT || "high" },
       max_output_tokens: 12000,
       input: [
         { role: "developer", content: [{ type: "input_text", text: instructions }] },

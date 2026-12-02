@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { conversationFixture } from "./fixtures/conversation-ui";
 
 const baseUrl = process.env.TORPLEX_E2E_MOCK_URL;
 
@@ -6,6 +7,7 @@ test("LCARS simulation supports operations and first-class AI acquisition", asyn
   test.skip(!baseUrl, "TORPLEX_E2E_MOCK_URL is required");
   test.setTimeout(30_000);
 
+  await conversationFixture(page);
   const browserErrors: string[] = [];
   page.on("console", (message) => {
     if (message.type() === "error") browserErrors.push(message.text());
@@ -17,14 +19,17 @@ test("LCARS simulation supports operations and first-class AI acquisition", asyn
   await expect(page).toHaveTitle("Torplex Operations");
   await expect(page.locator(".lcars-shell")).toBeVisible();
   await expect(page.locator(".simulation-banner")).toContainText("no live torrent, Plex, or Pi systems connected");
-  await expect(page.getByRole("link", { name: /Acquire/i })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Find with AI" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Talk to COMPUTER" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Send message" })).toBeVisible();
   await expect(page.locator("#connection")).toHaveText("Live", { timeout: 5_000 });
+  await expect(page.locator("#authStatus")).toHaveText("Unlocked");
+  await expect(page.locator("#logoutButton")).toBeVisible();
+  await expect(page.locator("#clearCompleted")).toBeEnabled();
   await expect(page.locator("#items .item")).toHaveCount(6);
   await expect(page.locator("#vpnStatus")).toHaveClass(/verified/);
-  await expect(page.locator(".map-peer-label")).toHaveCount(4);
   await page.locator("#tactical").scrollIntoViewIfNeeded();
   await expect(page.locator("#tactical")).toHaveAttribute("data-map-rendering", "running");
+  await expect(page.locator(".map-peer-label")).toHaveCount(4);
 
   const paintedSamples = async (selector: string) => page.locator(selector).evaluate((canvas: HTMLCanvasElement) => {
     const context = canvas.getContext("2d");
@@ -40,39 +45,50 @@ test("LCARS simulation supports operations and first-class AI acquisition", asyn
   await expect.poll(() => paintedSamples("#worldCanvas"), { timeout: 10_000 }).toBeGreaterThan(100);
 
   await page.evaluate(() => window.scrollTo(0, 0));
-  await page.locator("#quickSearch").fill("Acquire the complete Star Trek Picard series");
-  await page.getByRole("button", { name: "Find with AI" }).click();
-  await expect(page).toHaveURL(/\/add\?prompt=/);
-  await expect(page.getByRole("tab", { name: /Find with AI/i })).toHaveAttribute("aria-selected", "true");
-  await expect(page.locator("#catalogSearchPrompt")).toHaveValue("Acquire the complete Star Trek Picard series");
-  await page.locator("#searchRightsConfirmed").check();
-  await page.getByRole("button", { name: "Build proposal" }).click();
-  await expect(page.locator(".proposal-row")).toHaveCount(1, { timeout: 10_000 });
-  await expect(page.locator(".proposal-row")).toContainText("Complete series · S01-S03");
-  await expect(page.getByRole("button", { name: "Prepare 1 selected" })).toBeEnabled();
-
+  await page.getByRole("textbox", { name: "Message COMPUTER" }).fill("Acquire the complete Star Trek Picard series");
+  await page.getByRole("checkbox", { name: /I approve automatic downloads/ }).check();
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect(page.getByRole("log")).toContainText("Acquire the complete Star Trek Picard series");
+  await expect(page.getByRole("button", { name: "Stop AI", exact: true })).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
-  await expect(page.getByRole("button", { name: "Prepare 1 selected" })).toBeVisible();
-  await page.getByRole("button", { name: "Prepare 1 selected" }).click();
-  await expect(page.getByRole("tab", { name: /Source control/i })).toHaveAttribute("aria-selected", "true");
-  await expect(page.locator(".bulk-intake-item")).toHaveCount(1);
-  await expect(page.locator('.bulk-intake-item input[placeholder^="magnet:"]')).not.toHaveValue('');
+  await expect(page.getByRole("textbox", { name: "Message COMPUTER" })).toBeEnabled();
   expect(browserErrors).toEqual([]);
 });
 
-test("manual source control still opens with one convenient blank intake row", async ({ page }) => {
+test("authorization and queue controls initialize without the removed intake shortcut", async ({ page }) => {
   test.skip(!baseUrl, "TORPLEX_E2E_MOCK_URL is required");
+  await conversationFixture(page);
+  let authenticated = false;
+  await page.route('**/api/session', route => route.fulfill({ json: {
+    configured: true, authenticated, user: authenticated ? { name: 'Test operator' } : null,
+    loginUrl: '/auth/login', logoutUrl: '/auth/logout',
+  } }));
+  await page.goto(baseUrl!);
+  await expect(page.locator('#openIntake')).toHaveCount(0);
+  await expect(page.locator('#authStatus')).toHaveText('Upload locked');
+  await expect(page.locator('#logoutButton')).toBeHidden();
+  await expect(page.locator('#clearCompleted')).toBeDisabled();
+  authenticated = true;
+  await page.reload();
+  await expect(page.locator('#authStatus')).toHaveText('Unlocked');
+  await expect(page.locator('#logoutButton')).toBeVisible();
+  await expect(page.locator('#clearCompleted')).toBeEnabled();
+});
 
+test("old acquisition route redirects to the single conversation", async ({ page }) => {
+  test.skip(!baseUrl, "TORPLEX_E2E_MOCK_URL is required");
+  await conversationFixture(page);
   await page.goto(`${baseUrl}/add?mode=sources`);
-  await expect(page.getByRole("tab", { name: /Source control/i })).toHaveAttribute("aria-selected", "true");
-  await expect(page.locator(".bulk-intake-item")).toHaveCount(1);
-  await expect(page.locator(".bulk-intake-item")).toContainText("New torrent 1");
+  await expect(page).toHaveURL(/\/#acquisitions$/);
+  await expect(page.getByRole("textbox", { name: "Message COMPUTER" })).toBeVisible();
+  await expect(page.getByRole("tab")).toHaveCount(0);
 });
 
 test("Galaxy and Intrepid interfaces preserve their Starfleet visual contracts", async ({ page }) => {
   test.skip(!baseUrl, "TORPLEX_E2E_MOCK_URL is required");
   test.setTimeout(60_000);
+  await conversationFixture(page);
 
   type Theme = 'galaxy' | 'intrepid';
   const expected = {
@@ -119,6 +135,9 @@ test("Galaxy and Intrepid interfaces preserve their Starfleet visual contracts",
     if (path === '/') {
       await expect(page.locator('#connection')).toHaveText('Live', { timeout: 5_000 });
       await expect(page.locator('#items .item')).toHaveCount(6);
+      // Offscreen rows use content-visibility placeholders until first rendered.
+      for (const row of await page.locator('#items .item').all()) await row.scrollIntoViewIfNeeded();
+      await page.evaluate(() => window.scrollTo(0, 0));
     }
   };
 
@@ -265,7 +284,8 @@ test("Galaxy and Intrepid interfaces preserve their Starfleet visual contracts",
 
   for (const theme of ['galaxy', 'intrepid'] as const) {
     await loadTheme(theme, 390, '/add');
-    await expect(page.getByRole('tab')).toHaveCount(2);
+    await expect(page.getByRole('tab')).toHaveCount(0);
+    await expect(page.getByRole('textbox', { name: 'Message COMPUTER' })).toBeVisible();
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
     const addFits = await page.evaluate(() => {
       const viewport = document.documentElement.clientWidth;

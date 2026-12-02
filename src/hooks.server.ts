@@ -1,5 +1,10 @@
-import type { Handle } from "@sveltejs/kit";
+import type { Handle } from "@sveltejs/kit/hooks";
 import { mockUiEnabled, mockUiResponse } from "#lib/server/mock-ui";
+import { startIngestWorker } from "#lib/server/ingest-worker";
+
+export function init() {
+  if (!mockUiEnabled() && process.env.TORPLEX_INGEST_WORKER !== "false") startIngestWorker();
+}
 
 const unsafeMethods = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const formContentTypes = [

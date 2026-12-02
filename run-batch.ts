@@ -8,6 +8,10 @@ import {
   type MetadataCuratorRecord,
 } from "./src/lib/server/metadata-curator";
 import { aria2NetworkPolicyArgs } from "./src/lib/server/aria2-policy";
+import { withManifestLock } from "./src/lib/server/manifest-lock";
+import { ingestVerificationFiles, organizeIngestFiles } from "./src/lib/server/ingest-organize";
+import type { IngestFileRoute } from "./src/lib/server/ingest-files";
+import { reconcileDownloadControls, reconcileTransferReplacements, transferIsHeld } from './src/lib/server/acquisition-transfer-control';
 
 const root = process.env.BATCH_DIR ?? "/media/plex/.downloads/torrent-batch";
 const plexUrl = (process.env.PLEX_URL ?? "http://127.0.0.1:32400").replace(/\/$/, "");
@@ -42,7 +46,7 @@ const adaptiveScaleDownWriteRatio = Math.max(0.5, Number.parseFloat(process.env.
 const adaptiveScaleDownMs = Math.max(5, Number.parseInt(process.env.ADAPTIVE_SCALE_DOWN_SECONDS ?? "20", 10) || 20) * 1000;
 const adaptiveCooldownMs = Math.max(10, Number.parseInt(process.env.ADAPTIVE_COOLDOWN_SECONDS ?? "45", 10) || 45) * 1000;
 const checkIntegrity = /^(1|true|yes)$/i.test(process.env.ARIA2_CHECK_INTEGRITY ?? "");
-const videoExtensions = new Set([".mkv", ".mp4", ".m4v", ".avi", ".mov", ".webm"]);
+const videoExtensions = new Set([".mkv", ".mp4", ".m4v", ".avi", ".mov", ".webm", ".ts", ".m2ts"]);
 const subtitleExtensions = new Set([".srt", ".ass", ".ssa", ".vtt", ".sub"]);
 const ancillaryVideoPattern = /(?:^|[. _-])(?:sample|trailer|proof)(?:[. _-]|$)/i;
 const riskyAttachmentPattern = /\.(?:exe|dll|com|scr|bat|cmd|ps1|vbs|js|wsf|hta|msi|reg|lnk|desktop|appimage|apk|jar|dmg|pkg|deb|rpm|sh|py|pl|rb)$/i;
@@ -80,7 +84,8 @@ type ManifestItem = {
     | { strategy: "mergeRoot"; targetSubdir?: string }
     | { strategy: "routeDirectories"; routes: Array<{ sourcePath: string; destinationPath: string }> }
     | { strategy: "singleFile"; source: string; finalName: string }
-    | { strategy: "singleEpisode"; source: string; finalName: string };
+    | { strategy: "singleEpisode"; source: string; finalName: string }
+    | { strategy: "routeFiles"; files: IngestFileRoute[] };
 };
 
 type Manifest = {
@@ -120,11 +125,13 @@ async function saveManifest(manifest: Manifest) {
 }
 
 async function updateManifestItem(id: string, values: Partial<ManifestItem>) {
+  return withManifestLock(root, async () => {
   const manifest = await loadManifest();
   const item = manifest.items.find((entry) => entry.id === id);
   if (!item) return;
   Object.assign(item, values);
   await saveManifest(manifest);
+  });
 }
 
 function now() {
@@ -280,7 +287,7 @@ async function replaceHardLink(aliasPath: string, sourcePath: string) {
 async function relinkWatchthroughAliases(item: ManifestItem, swap: ReplacementSwap | null, destinations: string[]) {
   if (!swap?.aliases.length) return;
   const newVideos = (await Promise.all(destinations.map(collectVideoPaths))).flat();
-  const byEpisode = new Map(newVideos.map((path) => [episodeKey(path), path]).filter(([key]) => key));
+  const byEpisode = new Map(newVideos.map((path): [string, string] => [episodeKey(path), path]).filter(([key]) => key));
   for (const alias of swap.aliases) {
     const source = item.destination.type === "movie" && newVideos.length === 1
       ? newVideos[0]
@@ -418,6 +425,9 @@ async function probeMedia(path: string) {
 }
 
 async function selectedVideoFiles(item: ManifestItem, staging: string) {
+  if (item.organize.strategy === "routeFiles") {
+    return ingestVerificationFiles(sourceRoot(item), item.destination.path, join(staging, ".ingest-receipts"), item.organize.files);
+  }
   const isVideo = (file: string) => videoExtensions.has(extname(file).toLowerCase());
   if (item.selectedPaths?.length) {
     const rootSource = await resolveSourceRoot(item);
@@ -456,6 +466,7 @@ async function selectedVideoFiles(item: ManifestItem, staging: string) {
 }
 
 async function pruneUnselectedDownloadArtifacts(item: ManifestItem, logPath: string) {
+  if (item.organize.strategy === "routeFiles") return;
   if (!item.selectFiles?.length || !item.selectedPaths?.length) return;
   const rootSource = await resolveSourceRoot(item);
   const rootDetails = await stat(rootSource);
@@ -796,6 +807,12 @@ function stopAria2ForItem(itemId: string) {
   return pids;
 }
 
+function gracefullyStopAria2ForItem(itemId: string) {
+  const pids = [...aria2ProcessItems().entries()].filter(([,id])=>id===itemId).map(([pid])=>Number(pid));
+  for (const pid of pids) { try { process.kill(pid, 'SIGTERM'); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; } }
+  return pids.length > 0;
+}
+
 async function scanForMalware(item: ManifestItem, staging: string, logPath: string) {
   await setItemState(item.id, { securityScan: "running" });
   await appendBatch(`Scanning ${item.title} for malware`);
@@ -848,7 +865,11 @@ async function organize(item: ManifestItem) {
   const dest = item.destination.path;
   const organizedDestinations = new Set<string>();
 
-  if (item.organize.strategy === "moveRoot") {
+  if (item.organize.strategy === "routeFiles") {
+    const source = sourceRoot(item);
+    const destinations = await organizeIngestFiles(source, dest, join(staging, ".ingest-receipts"), item.organize.files);
+    destinations.forEach((destination) => organizedDestinations.add(destination));
+  } else if (item.organize.strategy === "moveRoot") {
     if (await pathExists(dest)) throw new Error(`Destination already exists: ${dest}`);
     const source = sourceRoot(item);
     if (await pathExists(source)) {
@@ -1183,6 +1204,7 @@ const interruptedItemIds = Object.entries(initialState.items)
   .filter(([, itemState]) => itemState.status === "active" || itemState.status === "organizing")
   .map(([id]) => id);
 for (const id of interruptedItemIds) {
+  if (initialState.items[id]?.status === 'organizing') initialState.items[id].importStartedAt ||= initialState.items[id].startedAt || now();
   initialState.items[id] = { ...initialState.items[id], status: "pending" };
   await rm(join(root, "control", "preempt", id), { force: true });
 }
@@ -1200,8 +1222,9 @@ if (interruptedItemIds.length > 0) {
 }
 
 async function processItem(item: ManifestItem) {
+  if (transferIsHeld(root,item.id)) return;
   const state = await loadState();
-  if (state.items[item.id]?.status === "completed" && existsSync(item.destination.path)) {
+  if (state.items[item.id]?.status === "completed") {
     await appendBatch(`Skipping completed item ${item.id}`);
     return;
   }
@@ -1276,6 +1299,11 @@ async function processItem(item: ManifestItem) {
       torrentSource,
     ];
     let exitCode = await runCommand(downloadArgs(), logPath);
+    if (transferIsHeld(root,item.id)) {
+      // A graceful interruption can report exit 0; that is not proof of a complete payload.
+      await setItemState(item.id,{status:'pending',startedAt:null,error:null,failedAt:null});
+      return;
+    }
     if (exitCode === 13) {
       const failedLog = await readFile(logPath, "utf8").catch(() => "");
       const missingControlFile = failedLog.includes("a control file(*.aria2) does not exist");
@@ -1290,6 +1318,7 @@ async function processItem(item: ManifestItem) {
       }
     }
     if (exitCode !== 0) {
+      if (transferIsHeld(root,item.id)) { await setItemState(item.id,{status:'pending',startedAt:null,error:null,failedAt:null}); return; }
       const preemptPath = join(root, "control", "preempt", item.id);
       if (await pathExists(preemptPath)) {
         await rm(preemptPath, { force: true });
@@ -1303,6 +1332,8 @@ async function processItem(item: ManifestItem) {
     }
     await setItemState(item.id, { payloadStatus: "complete", payloadCompletedAt: now() });
   }
+
+  if (transferIsHeld(root,item.id)) { await setItemState(item.id,{status:'pending'}); return; }
 
   await pruneUnselectedDownloadArtifacts(item, logPath);
 
@@ -1324,7 +1355,12 @@ async function processItem(item: ManifestItem) {
     await scanForMalware(item, staging, logPath);
   }
 
-  await setItemState(item.id, { status: "organizing" });
+  // Serialize the import boundary with command creation: a source cannot be held and imported concurrently.
+  const mayImport = await withManifestLock(root,async()=>{
+    if (transferIsHeld(root,item.id)) { await setItemState(item.id,{status:'pending'}); return false; }
+    await setItemState(item.id, { status: 'organizing', importStartedAt: now() }); return true;
+  });
+  if (!mayImport) return;
   await appendBatch(`Organizing ${item.title}`);
   let replacementSwap: ReplacementSwap | null = null;
   try {
@@ -1386,7 +1422,7 @@ async function processItem(item: ManifestItem) {
     await appendBatch(`FAILED ${item.title}: ${message}`);
     throw error;
   }
-  await setItemState(item.id, { status: "completed", completedAt: now(), error: null, failedAt: null });
+  await setItemState(item.id, { status: "completed", completedAt: now(), error: null, failedAt: null, importStartedAt: null });
   await appendBatch(`Completed ${item.title}`);
 }
 
@@ -1454,7 +1490,11 @@ async function pauseLowestPriorityItem(manifest: Manifest, state: State, reason:
 
 while (true) {
   const manifest = await loadManifest();
-  const state = await loadState();
+  let state = await loadState();
+  const controls={root,items:manifest.items,states:state.items,running:new Set(running.keys()),signalDownload:gracefullyStopAria2ForItem,updateState:setItemState};
+  await reconcileDownloadControls(controls);
+  await reconcileTransferReplacements({...controls,states:(await loadState()).items});
+  state = await loadState();
   const diskActivity = adaptiveConcurrency ? await sampleDiskActivity() : { writeBytesPerSecond: 0, busyPercent: 0 };
   const ingressBytesPerSecond = adaptiveConcurrency && running.size > 0
     ? await aggregateIngressBytesPerSecond([...running.keys()])
@@ -1499,13 +1539,10 @@ while (true) {
     } else if (maxConcurrentDownloads > 0 && running.size >= maxConcurrentDownloads) {
       break;
     }
-    if (running.has(item.id)) continue;
-    let status = state.items[item.id]?.status;
-    if (status === "completed" && !existsSync(item.destination.path)) {
-      await setItemState(item.id, { status: "pending", completedAt: null, error: "Completed destination is missing; queued again" });
-      await appendBatch(`Re-queued ${item.title}: completed destination is missing`);
-      status = "pending";
-    }
+    if (running.has(item.id) || transferIsHeld(root,item.id)) continue;
+    const status = state.items[item.id]?.status;
+    // Completion records fulfilled download intent, not a promise to keep media forever.
+    // A later library deletion must not silently authorize another download.
     if (status === "completed" || status === "failed") continue;
     completionLogged = false;
     if (adaptiveConcurrency && running.size >= adaptiveMinConcurrency) {

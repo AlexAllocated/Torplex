@@ -1,12 +1,1 @@
-<svelte:head>
-  <title>Add to Torplex</title>
-  <meta name="description" content="Inspect, organize, and add media sources to Torplex" />
-</svelte:head>
-
-<script>
-  import IntakeDialog from '#lib/components/IntakeDialog.svelte';
-</script>
-
-<main class="intake-page-shell">
-  <IntakeDialog />
-</main>
+<svelte:head><title>Torplex</title></svelte:head>
